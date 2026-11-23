@@ -8,6 +8,10 @@ on a CP2102 USB adapter. See [measured setup status](PI5_SETUP_STATUS.md) for
 test results and unresolved hardware issues, and the
 [robot integration guide](RL_TRAINING_AND_ROBOT_GUIDE.md) for steering/navigation.
 
+On a Pi already running Raspberry Pi OS / Debian 13 ARM64, use the
+[ROS 2 container setup](PI5_ROS2_CONTAINER.md) instead of adding Ubuntu
+repositories to the host.
+
 ## 1. Get the repository and dependencies
 
 ```bash
@@ -106,13 +110,16 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=usb
 lsusb
 python3 -m serial.tools.list_ports -v
-ls -l /dev/serial/by-id/
+ls -l /dev/serial/by-path/
 python3 "$KENNY_REPO/scripts/pi5_install_shortcuts.py"
 ```
 
 **Log out and back in** so the desktop session gets the new serial/video groups.
-Set `port` in `configs/pi5-lidar.yaml` to the actual LiDAR by-id path. The
-checked-in path is the tested Pi's adapter and can differ on another machine.
+Set `port` in `configs/pi5-lidar.yaml` to the actual LiDAR **by-path** link.
+Do not use `/dev/serial/by-id`: the LiDAR and both ESP32 CP2102 adapters share
+one serial number, so a by-id link can resolve to a wheel board. The sensor
+launch rejects a by-id `KENNY_LIDAR_PORT`. The checked-in path is hub port 2.1
+on the tested Pi and changes if the cable moves.
 Confirm the LiDAR model/revision and vendor parameter table before using it.
 The starting X3/X3 Pro settings are 115200 baud, single channel, 0.10–8 m,
 and a requested 6 Hz rotation setting. The tested hardware's observed rate
@@ -205,7 +212,26 @@ two skips after adding the visualization checks.
 | Lag | Disable unnecessary displays; reduce visualization `--fps`; profile before lowering sensor coverage |
 | Blank RGB-textured vendor cloud | Registration path is unvalidated; use the working distance-colored depth view |
 
-## 7. Optional simulator and model check
+## 7. Optional: start sensors and the web debugger at boot
+
+The ROS container setup (see [PI5_ROS2_CONTAINER.md](PI5_ROS2_CONTAINER.md))
+can run as two systemd services so they come back after a reboot:
+
+```bash
+sudo bash "$KENNY_REPO/scripts/pi5_install_services.bash" --user kenny          # install only
+sudo bash "$KENNY_REPO/scripts/pi5_install_services.bash" --user kenny --enable # + start, and at boot
+journalctl -u kenny-sensors -u kenny-web-debugger -f
+```
+
+- `kenny-sensors`: LiDAR + Astra Pro (`pi5_sensors.launch.py`). The LiDAR path
+  is in `/etc/default/kenny` (`KENNY_LIDAR_PATH`, a by-path link).
+- `kenny-web-debugger`: `http://127.0.0.1:8765/`, local only, starts disarmed.
+- **There is deliberately no service for the drive bridge, Collision Monitor or
+  Nav2.** Motor control is always started by hand, with someone at the cutoff.
+- Run `sudo systemctl stop kenny-sensors` before the desktop GUI or a mapping
+  launch: they start their own LiDAR driver, and two drivers can't share a port.
+
+## 8. Optional simulator and model check
 
 This is separate from system ROS Python. On ARM64 the pinned PyTorch wheel
 is available from PyPI; the laptop's CPU-wheel index is not needed here.

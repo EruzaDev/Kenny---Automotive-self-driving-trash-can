@@ -1,0 +1,20 @@
+# Local-only (127.0.0.1:8765) mapping debugger. Starts disarmed and never
+# opens motor serial ports. With no drive bridge running (there is
+# deliberately NO bridge service), its joystick cannot move the robot.
+# Installed by scripts/pi5_install_services.bash (@REPO@/@USER@ are substituted).
+[Unit]
+Description=Kenny local web debugger (127.0.0.1:8765, no motor access)
+Wants=kenny-sensors.service
+After=kenny-sensors.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/kenny
+Environment=KENNY_SERVICE_USER=@USER@
+ExecStart=/bin/bash @REPO@/scripts/pi5_ros2_container.bash python3 scripts/pi5_web_debugger.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

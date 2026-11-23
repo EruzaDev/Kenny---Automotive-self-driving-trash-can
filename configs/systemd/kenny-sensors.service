@@ -1,0 +1,24 @@
+# Sensor-only bringup: YDLIDAR + Astra Pro. Publishes /scan and camera topics.
+# Never opens the wheel-controller ports and never publishes motor commands.
+# Installed by scripts/pi5_install_services.bash (@REPO@/@USER@ are substituted).
+#
+# Stop this before running the desktop GUI, pi5_mapping.launch.py or
+# pi5_web_mapping.launch.py: those start their own LiDAR driver and two
+# drivers must not share one serial port.
+[Unit]
+Description=Kenny sensors (LiDAR + depth camera, no motor control)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/kenny
+Environment=KENNY_SERVICE_USER=@USER@
+ExecStartPre=/usr/bin/test -c ${KENNY_LIDAR_PATH}
+ExecStart=/bin/bash @REPO@/scripts/pi5_ros2_container.bash --camera --lidar ${KENNY_LIDAR_PATH} ros2 launch scripts/pi5_sensors.launch.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

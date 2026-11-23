@@ -98,7 +98,8 @@ ros2 launch "$KENNY_REPO/scripts/pi5_sensors.launch.py"
 
 This launch starts sensors only. Ctrl+C stops both drivers.
 LiDAR parameters are in `configs/pi5-lidar.yaml`; the serial device uses
-`/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0`.
+`/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2.1:1.0-port0` (hub port 2.1;
+by-id is ambiguous because all CP2102 adapters share one serial number).
 The launch uses the actual vendor filename `astra_pro.launch.xml` and disables
 the unused IR image stream. Depth registration remains off: RGB and depth
 pixels must not be assumed to correspond.
