@@ -420,3 +420,39 @@ Motor power remains OFF; this is not autonomous-drive validation.
   Do not raise the PWM ceiling or bypass stall protection.
 - Existing map snapshot: `artifacts/pi5/manual-room-joystick/after-joystick-stop.yaml`.
   It is not a validated navigation map. No new map was captured by the hand-spin.
+
+### Software updates — 2026-11-24
+
+- **LiDAR serial binding fixed (`e3c8937`):** `configs/pi5-lidar.yaml` now uses
+  the verified physical USB path
+  `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2.1:1.0-port0` instead of the
+  ambiguous CP2102 `/dev/serial/by-id` link, and `scripts/pi5_sensors.launch.py`
+  refuses a `by-id` `KENNY_LIDAR_PORT`. Updated `docs/PI5_SETUP.md` and
+  `docs/PI5_SETUP_STATUS.md`.
+- **Sensor-only systemd services added (`e3c8937`):** `configs/systemd/`
+  (`kenny-sensors.service`, `kenny-web-debugger.service`, `kenny.env`) and
+  `scripts/pi5_install_services.bash`, with non-interactive `KENNY_SERVICE_USER`
+  support in `scripts/pi5_ros2_container.bash`. Deliberately no service exists
+  for the drive bridge, Collision Monitor, or Nav2. Not yet installed/enabled on
+  the Pi host; run `sudo bash scripts/pi5_install_services.bash --user kenny --enable`
+  when ready.
+- **RL shadow-mode adapter and ROS node added (`8134041`):**
+  `kenny_rl/shadow.py` builds the `kenny-geometric-v3` 1,076-feature observation
+  from live LiDAR/depth/odom/route streams and evaluates `best.zip` in NumPy
+  without PyTorch or Gymnasium (~0.2 ms/step). `scripts/pi5_rl_shadow.py`
+  publishes suggestions only on `/kenny/shadow/policy_cmd` and
+  `/kenny/shadow/status` (never `/cmd_vel` or motor ports). Documented in
+  `docs/RL_SHADOW_MODE.md`; 7/7 unit tests in `tests/test_shadow.py` passed.
+- **Repository state:** prior Pi 5 bringup work (`87637da`) and today's changes
+  are committed locally on `main` (not yet pushed to `origin/main`).
+- **Remaining autonomy blockers (hardware/field):**
+  1. Motor power / loaded start stall (measure battery and L298N `VS`/`GND`
+     voltage under load; evaluate MOSFET driver replacement if L298N drop
+     prevents low-speed breakaway).
+  2. Longer monitored encoder/serial endurance under load (right rear C0 fault
+     still not proven cleared).
+  3. Measure LiDAR `(x, y, z, yaw)` offset from `base_link` and centre-to-centre
+     wheel track, then bring up `/odom` + TF and recalibrate/identify the IMU.
+  4. Validate Collision Monitor stopping distance, physical e-stop, full-area
+     supervised mapping, Pi-side localization/ArUco, cliff hardware, and
+     shadow-mode evaluation before any unattended driving.
