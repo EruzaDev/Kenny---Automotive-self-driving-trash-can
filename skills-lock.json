@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "Nav2 Navigation Skill": {
+      "source": "a5c-ai/babysitter",
+      "commit": "feb68abe397acc14f32b34984975c48fedba2b33",
+      "sourceType": "github",
+      "skillPath": "library/specializations/robotics-simulation/skills/nav2-navigation/SKILL.md",
+      "computedHash": "8f9a8ea05610d2c0f8622c246125e97009396a30281587d39bcaac6f67475812"
+    }
+  }
+}

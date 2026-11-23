@@ -1,0 +1,10 @@
+*
+!containers/
+containers/*
+!containers/ros2/
+containers/ros2/*
+!containers/ros2/Containerfile
+!containers/ros2/entrypoint.bash
+!scripts/
+scripts/*
+!scripts/pi5_patch_astra.py

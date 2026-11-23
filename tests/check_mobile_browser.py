@@ -6,6 +6,7 @@ Writes a mock-telemetry preview to artifacts/mobile/joystick-preview.png.
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import threading
 from urllib.parse import parse_qs
@@ -63,7 +64,10 @@ def main():
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(
+                **({"executable_path": os.environ["KENNY_CHROMIUM_EXECUTABLE"]}
+                   if "KENNY_CHROMIUM_EXECUTABLE" in os.environ else {})
+            )
             context = browser.new_context(viewport={"width":390,"height":844}, is_mobile=True, has_touch=True)
             context.route("**/api/*", api)
             page = context.new_page()
@@ -110,6 +114,12 @@ def main():
             page.wait_for_timeout(180)
             assert state["w"] > 0  # Left drag -> positive turn rate.
             page.mouse.up(); page.wait_for_timeout(120)
+            assert state["v"] == 0 and state["w"] == 0
+            page.mouse.move(cx,cy); page.mouse.down(); page.mouse.move(cx+65,cy)
+            page.wait_for_timeout(180)
+            assert state["w"] < 0  # Right drag -> negative turn rate.
+            page.mouse.up(); page.wait_for_timeout(120)
+            assert state["v"] == 0 and state["w"] == 0
             page.mouse.move(cx,cy); page.mouse.down(); page.mouse.move(cx,cy+70)
             page.wait_for_timeout(180)
             assert state["v"] < 0
@@ -134,7 +144,7 @@ def main():
             assert page.locator("#arm").is_disabled()
             assert not errors, errors
             browser.close()
-            print("Browser checks passed: phone layout, touch drag, neutral startup, forward/reverse/turn, release-zero with an outstanding request, STOP, blur, rejected command, E-stop lockout; no JS errors")
+            print("Browser checks passed: phone layout, touch drag, neutral startup, forward/reverse/left/right, release-zero with an outstanding request, STOP, blur, rejected command, E-stop lockout; no JS errors")
     finally:
         server.shutdown(); server.server_close()
 

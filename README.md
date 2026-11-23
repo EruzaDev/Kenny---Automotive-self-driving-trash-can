@@ -474,3 +474,9 @@ failures retain good localization but show obstacle or no-route deadlocks;
 these checks do not establish a controller fix or hardware safety.
 
 The sibling [Kenny Environment Studio](../kenny-map-editor/README.md) can create measured maps, place ArUco landmarks and obstacles, and capture ROS scan maps. Load an exported `environment.json` with `python -m kenny_rl.demo --environment /path/environment.json`, or pass `--environment` to evaluation. Rectangular maps retain their actual width and height. Exported maps use ROS world coordinates; demo start/goal overrides use simulator coordinates after transforming by the inverse grid origin. The original map origin and full marker metadata remain available on the loaded world.
+# Pi 5 mapping debugger
+
+The local [mapping debugger](docs/PI5_WEB_DEBUGGER.md) provides a browser
+joystick, LiDAR plot, RGB/depth views, wheel and encoder diagnostics. It starts
+disarmed; powered driving requires the guarded ROS bridge and collision monitor
+and is blocked until the current encoder faults are resolved.

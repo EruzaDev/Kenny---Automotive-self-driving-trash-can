@@ -1,0 +1,53 @@
+FROM docker.io/library/ros:jazzy-ros-base
+
+ARG UBUNTU_PORTS_MIRROR=https://ports.ubuntu.com/ubuntu-ports
+RUN --mount=type=cache,id=kenny-noble-apt,target=/var/cache/apt \
+    sed -i "s|http://ports.ubuntu.com/ubuntu-ports|${UBUNTU_PORTS_MIRROR}|g" \
+      /etc/apt/sources.list.d/ubuntu.sources \
+    && mv /etc/apt/apt.conf.d/docker-clean /tmp/docker-clean \
+    && apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+      build-essential cmake git pkg-config python3-colcon-common-extensions \
+      python3-numpy python3-serial usbutils v4l-utils \
+      libeigen3-dev libgflags-dev libgoogle-glog-dev libopencv-dev \
+      libusb-1.0-0-dev libuvc-dev \
+      ros-jazzy-camera-info-manager ros-jazzy-cv-bridge \
+      ros-jazzy-image-geometry ros-jazzy-image-publisher ros-jazzy-image-transport \
+      ros-jazzy-nav2-bringup ros-jazzy-navigation2 ros-jazzy-rmw-cyclonedds-cpp \
+      ros-jazzy-robot-localization ros-jazzy-robot-state-publisher ros-jazzy-rviz2 \
+      ros-jazzy-slam-toolbox ros-jazzy-tf2-eigen ros-jazzy-tf2-sensor-msgs \
+      ros-jazzy-xacro \
+    && mv /tmp/docker-clean /etc/apt/apt.conf.d/docker-clean \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG BUILD_JOBS=2
+RUN git init /tmp/YDLidar-SDK \
+    && git -C /tmp/YDLidar-SDK fetch --depth=1 https://github.com/YDLIDAR/YDLidar-SDK.git 42a82ed10d2304094c111fc63dee8e4a229b79b7 \
+    && git -C /tmp/YDLidar-SDK checkout --detach FETCH_HEAD \
+    && cmake -S /tmp/YDLidar-SDK -B /tmp/YDLidar-SDK/build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /tmp/YDLidar-SDK/build -j "$BUILD_JOBS" \
+    && cmake --install /tmp/YDLidar-SDK/build \
+    && ldconfig \
+    && rm -rf /tmp/YDLidar-SDK
+
+COPY scripts/pi5_patch_astra.py /tmp/pi5_patch_astra.py
+RUN mkdir -p /tmp/drivers/src \
+    && cd /tmp/drivers/src \
+    && git init ydlidar_ros2_driver \
+    && git -C ydlidar_ros2_driver fetch --depth=1 https://github.com/YDLIDAR/ydlidar_ros2_driver.git 4ef70d3f32a85704ade0be54b214f3763b1ab3e8 \
+    && git -C ydlidar_ros2_driver checkout --detach FETCH_HEAD \
+    && git init ros2_astra_camera \
+    && git -C ros2_astra_camera fetch --depth=1 https://github.com/orbbec/ros2_astra_camera.git f7e71d9ce806e788cb48d8580aac2c778fba4214 \
+    && git -C ros2_astra_camera checkout --detach FETCH_HEAD \
+    && python3 /tmp/pi5_patch_astra.py --source "$PWD/ros2_astra_camera" \
+    && cd /tmp/drivers \
+    && MAKEFLAGS="-j${BUILD_JOBS}" bash -ec 'source /opt/ros/jazzy/setup.bash && \
+         colcon build --executor sequential --install-base /opt/kenny_drivers \
+           --packages-up-to ydlidar_ros2_driver astra_camera \
+           --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF' \
+    && rm -rf /tmp/drivers /tmp/pi5_patch_astra.py
+
+COPY containers/ros2/entrypoint.bash /kenny_entrypoint.bash
+ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ENTRYPOINT ["/bin/bash", "/kenny_entrypoint.bash"]
+CMD ["bash"]

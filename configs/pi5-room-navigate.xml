@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!-- Replan around observed obstacles; fail the goal instead of driving a blind
+     Spin or BackUp recovery on Kenny's unvalidated physical drive. -->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <PipelineSequence name="KennyReplanning">
+      <RateController hz="1.0">
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowPath"/>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

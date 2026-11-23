@@ -9,7 +9,10 @@ reference to JGB37-529 needs confirmation against the actual motor label.
 
 One ESP32 and one L298N control the two left motors; another ESP32 and
 L298N control the two right motors. Motor 1 means the motor on OUT1/OUT2;
-Motor 2 means the motor on OUT3/OUT4. Front/rear positions are not yet assigned.
+Motor 2 means the motor on OUT3/OUT4. Left rear is M1 and left front is M2.
+On the right, a raised-wheel pulse and an operator-identified hand-spin test
+on 2026-11-23 support right front=M1/C1 and right rear=M2/C0. Recheck these
+assignments after any wiring changes.
 Follow printed GPIO labels, not physical header position numbers.
 
 This is a wiring record, not tested motor firmware. Encoder supply voltage,
@@ -72,6 +75,60 @@ push-pull output requires suitable voltage conversion. Open-collector outputs
 may need external pull-ups to 3.3 V, subject to the encoder circuit. GPIO34
 has no internal pull-up. The encoder supply is separate from motor power:
 do not connect it to 12 V without an explicit encoder specification.
+
+## Diagnose Left Motor 1 before commanding the other wheels
+
+Run only with all four wheels raised, a person at the physical cutoff,
+and no dashboard or ROS bridge holding the ports. Verify the port identities.
+On the latest bench setup, left was hub `2.2` and right was `2.1`.
+
+```bash
+python3 -m scripts.pi5_left_m1_diagnostic --confirm-raised \
+  --output artifacts/pi5/left-m1-startup.json \
+  /dev/serial/by-path/platform-xhci-hcd.0-usb-0:2.2:1.0-port0 \
+  /dev/serial/by-path/platform-xhci-hcd.0-usb-0:2.1:1.0-port0
+```
+
+The test commands only Left M1 at no more than 75 PWM for less than half a
+second under normal timing, keeps the 200 ms firmware watchdog, and sends
+STOP to both boards afterward. It records commanded and reported PWM,
+raw counts, and RPM from controller uptime. A missed reply, encoder
+fault, unexpected encoder movement, or overspeed ends the pulse.
+Exit code 2 means fewer than eight forward counts, not proof of a bad
+motor. Firmware-reported PWM is **not** measured voltage, and encoder
+movement is not an independent visual measurement.
+
+With power disconnected, clip probes before testing and keep hands clear.
+Mark the tire and watch it or record slow-motion video. Measure the **left**
+driver's `VS` to `GND` at idle and use MIN/MAX during the pulse. If supply
+is steady, inspect `ENA` (GPIO32), `IN1` (GPIO23), and `IN2` (GPIO13)
+against driver ground: PWM on ENA and opposite logic levels on IN1/IN2
+during drive. Check shared ground, remove the ENA jumper, and verify the
+module's separate 5 V logic-supply arrangement. Check the motor output
+**across OUT1 and OUT2** with a floating DC meter or a properly rated
+differential probe. A DC meter may average the PWM or miss the short
+pulse; never clip an earth-referenced scope ground to either motor output.
+
+| Observation | Next check |
+| --- | --- |
+| Supply drops under command | Battery or supply capacity, fuse holder, connectors and wiring voltage drop |
+| Supply steady, but no ENA PWM or wrong direction levels | GPIO-to-driver wiring, ground, enable jumper, board/firmware variant |
+| ENA and inputs correct, but no output across OUT1/OUT2 | Driver logic supply, module fault, or driver protection |
+| Output present, wheel stationary | Motor leads, driver voltage loss under load, rubbing or axle/gearbox drag; compare against a known-good wheel unpowered without forcing the gearbox |
+| Wheel turns but counts stay flat, jump, or gain errors | Encoder A/B, supply/ground, expected C0 channel on left M1 |
+
+For the nominal 30:1 variant, 11 encoder cycles per motor-shaft turn ×
+4 quadrature edges × 30 gives **1,320 counts per wheel revolution**.
+Previously observed one-turn counts (L1/L2/R1/R2: 1327/1439/1322/1299)
+support 1,320 provisionally, but Left M2 is an outlier. With motor power
+off, mark each tire, turn it five complete turns in one direction, and
+divide the absolute count change by five; record any new errors. Verify
+the exact gearmotor label and datasheet for the actual ratio.
+The RPM calculation is `Δcounts × 60,000 / (CPR × Δuptime_ms)`, with
+per-side signs and the measured right-side channel swap. The flashed
+`KENNY_SIDE_V3` source is not in the repository, so the GPIO assignments
+are a wiring reference, not confirmation of actual PWM frequency or
+pin states.
 
 ## Resistors and capacitors
 

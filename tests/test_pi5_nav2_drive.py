@@ -1,0 +1,166 @@
+import unittest
+from unittest.mock import patch
+
+from scripts.pi5_drive_dry_run import DryRunGate
+from scripts.pi5_nav2_drive import Pair, WheelServo, prepare_nav2_enable, startup_cap, valid_manual_pwm
+
+
+class Board:
+    def __init__(self):
+        self.port = "test USB controller"
+        self.commands = []
+        self.seq = self.armed = 0
+        self.reply = b""
+        self.bad_ack = False
+
+    def write(self, data):
+        self.commands.append(data)
+        fields = data.split()
+        if fields[0] == b"STOP":
+            self.armed = 0
+        elif fields[0] == b"SIDE":
+            self.reply = b"OK SIDE " + fields[1]
+        elif fields[0] == b"ARM":
+            self.armed = 1
+        elif fields[0] == b"P":
+            self.seq = int(fields[1]) - int(self.bad_ack)
+        elif fields[0] == b"STATUS":
+            self.reply = f"S 100 {self.armed} {self.seq} 0 0 0 0 0 0".encode()
+
+    def read_until(self, size):
+        return self.reply + b"\n"
+
+
+class TestDrive(unittest.TestCase):
+    def test_startup_cap_defaults_only_in_explicit_drive_mode(self):
+        self.assertEqual(startup_cap(True), 140)
+        self.assertEqual(startup_cap(False), 75)
+        self.assertEqual(startup_cap(True, 75), 75)
+        with self.assertRaises(ValueError):
+            startup_cap(False, 140)
+
+    def test_idle_nav2_enable_requires_unique_collision_monitor(self):
+        from types import SimpleNamespace
+        publisher = SimpleNamespace(node_name="collision_monitor",
+                                    topic_type="geometry_msgs/msg/TwistStamped")
+        gate = DryRunGate()
+        gate.mark("scan", 1.)
+        gate.mark("odometry", 1.)
+        prepare_nav2_enable(gate, [publisher], 1.)
+        self.assertEqual(gate.set_enabled(True, 1.), (True, "dry-run enabled; no motor connection"))
+        self.assertEqual(gate.tick(1.).mode, "IDLE")
+        gate.set_enabled(False, 1.)
+        gate.command((.08, 0, 0, 0, 0, 0), 1.1)
+        prepare_nav2_enable(gate, [publisher], 1.1)
+        self.assertFalse(gate.set_enabled(True, 1.1)[0])
+        with self.assertRaises(RuntimeError):
+            prepare_nav2_enable(gate, [publisher, publisher], 1.1)
+
+    def test_pair_rejects_split_ack_and_stops_both(self):
+        links = [Board(), Board()]
+        pair = Pair(links)
+        pair.arm()
+        self.assertTrue(all(b"P 1 0 0\n" in link.commands for link in links))
+        pair.write((3, 4, 5, 6))
+        self.assertIn(b"P 2 3 4\n", links[0].commands)
+        self.assertIn(b"P 2 5 6\n", links[1].commands)
+        links[1].bad_ack = True
+        with self.assertRaisesRegex(RuntimeError, "right controller"):
+            pair.write((6, 6, 6, 6))
+        self.assertTrue(all(link.commands[-1] == b"STOP\n" for link in links))
+        self.assertFalse(pair.armed)
+
+    def test_stale_serial_cadence_stops_without_sending_nonzero(self):
+        links = [Board(), Board()]
+        pair = Pair(links)
+        pair.arm()
+        with patch("scripts.pi5_nav2_drive.time.monotonic", return_value=pair.last_send + .16):
+            with self.assertRaisesRegex(RuntimeError, "cadence"):
+                pair.write((6, 6, 6, 6))
+        self.assertTrue(all(b"P 2 6 6\n" not in link.commands and link.commands[-1] == b"STOP\n"
+                            for link in links))
+        self.assertFalse(pair.armed)
+
+    def test_missing_zero_ack_never_leaves_pair_armed(self):
+        links = [Board(), Board()]
+        links[1].bad_ack = True
+        pair = Pair(links)
+        with self.assertRaisesRegex(RuntimeError, "right controller"):
+            pair.arm()
+        self.assertFalse(pair.armed)
+        self.assertTrue(all(link.commands[-1] == b"STOP\n" for link in links))
+
+    def test_servo_faults_at_stall_or_wrong_sign(self):
+        servo = WheelServo()
+        for i in range(13):
+            self.assertLessEqual(servo.update(18, 0, .05, i*.05), 75)
+        with self.assertRaises(RuntimeError):
+            servo.update(18, 0, .05, .7)
+        with self.assertRaises(RuntimeError):
+            WheelServo().update(18, -10, .05, 0)
+
+    def test_bench_cap_only_applies_to_one_forward_wheel(self):
+        for request, allowed in [((140,0,0,0), True), ((140,1,0,0), False),
+                                 ((141,0,0,0), False), ((-140,0,0,0), False)]:
+            pair = Pair([Board(), Board()], bench_wheel=0)
+            pair.arm()
+            if allowed:
+                pair.write(request)
+            else:
+                with self.assertRaises(RuntimeError):
+                    pair.write(request)
+                self.assertFalse(pair.armed)
+
+    def test_140_commissioning_cap_is_explicit_and_not_open_loop_after_motion(self):
+        pair = Pair([Board(), Board()], drive_cap=140)
+        pair.arm()
+        pair.write((140, 0, 0, 0))
+        default_pair = Pair([Board(), Board()])
+        default_pair.arm()
+        with self.assertRaises(RuntimeError):
+            default_pair.write((140, 0, 0, 0))
+        servo = WheelServo(pwm_cap=140)
+        duties = [servo.update(12, 0, .05, i * .05) for i in range(4)]
+        self.assertGreater(duties[-1], 75)
+        self.assertLessEqual(duties[-1], 140)
+        self.assertEqual(servo.update(12, 4, .05, .20), duties[-1])
+        self.assertEqual(servo.update(12, 4, .05, .25), duties[-1])
+        self.assertLessEqual(servo.update(12, 4, .05, .30), 75)
+        self.assertEqual(servo.update(12, 22, .05, .35), 0)
+        self.assertGreaterEqual(servo.update(12, 0, .05, .40), 75)
+        with self.assertRaises(RuntimeError):
+            servo.update(12, 40, .05, .45)
+
+    def test_single_startup_twitch_does_not_extend_stall_deadline(self):
+        servo = WheelServo(pwm_cap=140)
+        for i in range(13):
+            duty = servo.update(12, 4 if i in (2, 12) else 0, .05, i * .05)
+            self.assertLessEqual(duty, 140)
+            self.assertFalse(servo.started)
+        with self.assertRaisesRegex(RuntimeError, "stalled"):
+            servo.update(12, 0, .05, .7)
+
+    def test_manual_pwm_ceiling_applies_to_startup_and_serial_output(self):
+        self.assertEqual(valid_manual_pwm(100), 100)
+        for value in (74, 141, True, 100.5):
+            with self.assertRaises(ValueError):
+                valid_manual_pwm(value)
+        with self.assertRaises(ValueError):
+            valid_manual_pwm(100, ceiling=75)
+        servo = WheelServo(pwm_cap=100)
+        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(4)], [75, 100, 100, 100])
+        pair = Pair([Board(), Board()], drive_cap=140)
+        pair.drive_cap = valid_manual_pwm(100, pair.drive_cap)
+        pair.arm()
+        pair.write((100, 0, 0, 0))
+        with self.assertRaises(RuntimeError):
+            pair.write((101, 0, 0, 0))
+        self.assertFalse(pair.armed)
+
+    def test_repeated_overspeed_cuts_stop_instead_of_restarting_forever(self):
+        servo = WheelServo(pwm_cap=140)
+        self.assertEqual(servo.update(10, 22, .05, 0), 0)
+        servo.update(10, 0, .05, .05)
+        self.assertEqual(servo.update(10, 22, .05, .1), 0)
+        with self.assertRaisesRegex(RuntimeError, "repeatedly overshot"):
+            servo.update(10, 22, .05, .15)
