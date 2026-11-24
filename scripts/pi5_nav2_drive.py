@@ -135,7 +135,7 @@ class WheelServo:
         self.overspeed_cuts = 0
 
     def update(self, target, rpm, dt, now):
-        if abs(target) < 0.5:
+        if abs(target) < 1.5:
             self.duty, self.last_motion, self.started, self.overspeed_cuts = 0., None, False, 0
             self.motion_samples = 0
             return 0

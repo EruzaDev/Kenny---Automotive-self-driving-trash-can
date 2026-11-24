@@ -35,10 +35,10 @@ class DryRunGateTest(unittest.TestCase):
 
     def test_clamps_both_channels_without_changing_curvature(self):
         self.enable()
-        self.gate.command(twist(0.36, 0.72), 10.01)
+        self.gate.command(twist(0.36, 1.2), 10.01)
         out = self.gate.tick(10.02)
         self.assertAlmostEqual(out.linear, 0.18)
-        self.assertAlmostEqual(out.angular, 0.36)
+        self.assertAlmostEqual(out.angular, 0.60)
         self.assertGreater(out.right_rpm, out.left_rpm)
 
     def test_missing_command_latches_and_fresh_spam_does_not_reenable(self):
