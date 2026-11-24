@@ -4,9 +4,9 @@ ydlidar_ros2_driver_node:
   ros__parameters:
     # All three CP2102 adapters (LiDAR + both ESP32s) advertise the same
     # serial number, so /dev/serial/by-id is ambiguous. Use the physical
-    # USB path: LiDAR on hub port 2.1 (2026-11-23 layout). Re-verify after
-    # any re-cabling; KENNY_LIDAR_PORT overrides this value.
-    port: /dev/serial/by-path/platform-xhci-hcd.0-usb-0:2.1:1.0-port0
+    # USB path: LiDAR on hcd.1 hub port 2.4 (2026-11-24 layout). Re-verify
+    # after any re-cabling; KENNY_LIDAR_PORT overrides this value.
+    port: /dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0
     frame_id: laser_frame
     ignore_array: ""
     baudrate: 115200

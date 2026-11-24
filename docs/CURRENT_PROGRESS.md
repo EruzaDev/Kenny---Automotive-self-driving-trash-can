@@ -497,3 +497,10 @@ Motor power remains OFF; this is not autonomous-drive validation.
   - Note: XL4016 output measured **13 V** (slightly high; dial CV back to
     12.0 V before floor driving). Right rear showed higher breakaway friction
     (~70–75 PWM) than the other three (~20–30 PWM) during a slow ramp.
+- **Sensors reconnected & verified (2026-11-24 11:44):**
+  - Left ESP32: `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.2:1.0-port0`
+  - Right ESP32: `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0`
+  - LiDAR: `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0`
+  - Astra Pro: both `2bc5:0501` (RGB) and `2bc5:0403` (depth) enumerated.
+  - Updated `configs/pi5-lidar.yaml` and `configs/systemd/kenny.env` to the new
+    LiDAR `by-path` link.
