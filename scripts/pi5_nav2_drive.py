@@ -21,7 +21,7 @@ MAX_ACTIVE_GAP = .15
 START_MOTION_SAMPLES = 3
 PHYSICAL_WHEELS = ("left rear", "left front", "right front", "right rear")
 MIN_MANUAL_PWM = 75
-MAX_MANUAL_PWM = 140
+MAX_MANUAL_PWM = 190
 
 
 def valid_manual_pwm(pwm, ceiling=MAX_MANUAL_PWM):
@@ -33,8 +33,8 @@ def valid_manual_pwm(pwm, ceiling=MAX_MANUAL_PWM):
 def startup_cap(allow_drive, requested=None):
     """Use the measured startup cap only for explicitly enabled drive mode."""
     cap = requested if requested is not None else (140 if allow_drive else 75)
-    if cap not in (75, 140) or (cap == 140 and not allow_drive):
-        raise ValueError("140 PWM startup requires explicit --drive")
+    if cap not in (75, 140, 190) or (cap > 75 and not allow_drive):
+        raise ValueError("startup PWM above 75 requires explicit --drive")
     return cap
 
 
@@ -44,8 +44,8 @@ class Pair:
         self.links = links
         if bench_wheel is not None and bench_wheel not in range(4):
             raise ValueError("invalid bench wheel")
-        if drive_cap not in (75, 140):
-            raise ValueError("drive cap must be the 75 PWM default or explicit 140 PWM commissioning limit")
+        if drive_cap not in (75, 140, 190):
+            raise ValueError("drive cap must be 75, 140, or 190 PWM")
         self.bench_wheel = bench_wheel
         self.drive_cap = drive_cap
         self.sequence = 0
@@ -422,7 +422,7 @@ def main():
                         help="run zero-PWM watchdog preflight and permit explicit drive enable")
     parser.add_argument("--watchdog-on-arm", action="store_true",
                         help="defer the zero-PWM watchdog preflight until the first Arm request")
-    parser.add_argument("--startup-pwm", type=int, choices=(75, 140),
+    parser.add_argument("--startup-pwm", type=int, choices=(75, 140, 190),
                         help="drive-mode startup cap (default 140 with --drive; 75 in monitor mode)")
     args = parser.parse_args()
     if args.watchdog_on_arm and not args.drive:

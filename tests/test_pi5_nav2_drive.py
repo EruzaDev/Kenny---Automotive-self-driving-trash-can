@@ -36,8 +36,11 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(startup_cap(True), 140)
         self.assertEqual(startup_cap(False), 75)
         self.assertEqual(startup_cap(True, 75), 75)
+        self.assertEqual(startup_cap(True, 190), 190)
         with self.assertRaises(ValueError):
             startup_cap(False, 140)
+        with self.assertRaises(ValueError):
+            startup_cap(False, 190)
 
     def test_idle_nav2_enable_requires_unique_collision_monitor(self):
         from types import SimpleNamespace
@@ -142,7 +145,8 @@ class TestDrive(unittest.TestCase):
 
     def test_manual_pwm_ceiling_applies_to_startup_and_serial_output(self):
         self.assertEqual(valid_manual_pwm(100), 100)
-        for value in (74, 141, True, 100.5):
+        self.assertEqual(valid_manual_pwm(190), 190)
+        for value in (74, 191, True, 100.5):
             with self.assertRaises(ValueError):
                 valid_manual_pwm(value)
         with self.assertRaises(ValueError):

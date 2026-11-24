@@ -73,7 +73,7 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual(reply.status, 200)
             self.assertTrue(state.stopped)
             for data in (b'{}', b'{"wheel_rpm":20,"pwm_limit":100}',
-                         b'{"wheel_rpm":12,"pwm_limit":141}'):
+                         b'{"wheel_rpm":12,"pwm_limit":191}'):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(address + "/api/arm", data=data, headers=request.headers))
                 self.assertEqual(error.exception.code, 400)

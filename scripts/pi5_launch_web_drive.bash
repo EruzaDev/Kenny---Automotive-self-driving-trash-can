@@ -18,7 +18,7 @@ drive_flag=()
 open_browser=1
 while (( $# )); do
     case "$1" in
-        --drive) drive_flag=(--drive); shift ;;
+        --drive) drive_flag=(--drive --startup-pwm 190); shift ;;
         --no-browser) open_browser=0; shift ;;
         -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
