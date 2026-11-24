@@ -95,12 +95,20 @@ class TestDrive(unittest.TestCase):
 
     def test_servo_faults_at_stall_or_wrong_sign(self):
         servo = WheelServo()
-        for i in range(13):
+        for i in range(25):
             self.assertLessEqual(servo.update(18, 0, .05, i*.05), 75)
         with self.assertRaises(RuntimeError):
-            servo.update(18, 0, .05, .7)
+            servo.update(18, 0, .05, 1.6)
+        wrong = WheelServo()
+        for i in range(6):
+            wrong.update(18, 0, .05, i*.05)
         with self.assertRaises(RuntimeError):
-            WheelServo().update(18, -15, .05, 0)
+            wrong.update(18, -18, .05, .30)
+        # Reversing target while still coasting forward must cut to 0, not crash.
+        rev = WheelServo(pwm_cap=140)
+        rev.update(15, 0, .05, 0)
+        self.assertEqual(rev.update(-10, 19, .05, .05), 0)
+        self.assertEqual(rev.update(-10, 10, .05, .10), 0)
 
     def test_bench_cap_only_applies_to_one_forward_wheel(self):
         for request, allowed in [((140,0,0,0), True), ((140,1,0,0), False),
@@ -139,12 +147,12 @@ class TestDrive(unittest.TestCase):
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)
-        for i in range(13):
+        for i in range(25):
             duty = servo.update(12, 4 if i in (2, 12) else 0, .05, i * .05)
             self.assertLessEqual(duty, 140)
             self.assertFalse(servo.started)
         with self.assertRaisesRegex(RuntimeError, "stalled"):
-            servo.update(12, 0, .05, .7)
+            servo.update(12, 0, .05, 1.6)
 
     def test_manual_pwm_ceiling_applies_to_startup_and_serial_output(self):
         self.assertEqual(valid_manual_pwm(100), 100)

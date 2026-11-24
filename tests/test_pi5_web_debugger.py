@@ -14,15 +14,15 @@ from scripts import pi5_web_debugger as module
 class JoystickTests(unittest.TestCase):
     def test_forward_only_with_limited_turn(self):
         self.assertAlmostEqual(module.joystick_command(0, -1)[0], 12 * math.tau * module.WHEEL_RADIUS / 60)
-        self.assertEqual(module.joystick_command(0, 1), (0., 0.))
+        self.assertAlmostEqual(module.joystick_command(0, 1)[0], -12 * math.tau * module.WHEEL_RADIUS / 60)
         for rpm in (1, 12, 19):
-            for x, y in ((1, -1), (-1, -1), (1, 0), (0, -1)):
+            for x, y in ((1, -1), (-1, -1), (1, 0), (0, -1), (0, 1)):
                 v, w = module.joystick_command(x, y, rpm)
-                wheel_peak = (v + abs(w) * module.TRACK_WIDTH / 2) * 60 / (math.tau * module.WHEEL_RADIUS)
+                wheel_peak = (abs(v) + abs(w) * module.TRACK_WIDTH / 2) * 60 / (math.tau * module.WHEEL_RADIUS)
                 self.assertLessEqual(wheel_peak, rpm + 1e-9)
-                if y == -1:
+                if abs(y) == 1:
                     self.assertAlmostEqual(wheel_peak, rpm)
-                self.assertLessEqual(v, module.MAX_LINEAR)
+                self.assertLessEqual(abs(v), module.MAX_LINEAR)
                 self.assertLessEqual(abs(w), module.MAX_ANGULAR)
 
     def test_rejects_invalid_input(self):

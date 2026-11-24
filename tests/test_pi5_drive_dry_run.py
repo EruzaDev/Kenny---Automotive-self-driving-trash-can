@@ -77,7 +77,7 @@ class DryRunGateTest(unittest.TestCase):
                 self.assert_stopped(10.36, "DISABLED")
 
     def test_invalid_inputs_latch(self):
-        for command in (twist(math.nan), twist(-0.01), (0, 1, 0, 0, 0, 0)):
+        for command in (twist(math.nan), (0, 1, 0, 0, 0, 0)):
             with self.subTest(command=command):
                 self.gate = DryRunGate()
                 self.enable()

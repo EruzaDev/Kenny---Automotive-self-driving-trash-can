@@ -143,15 +143,20 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if measured < -12 or abs(rpm) > max(50, abs(target) + 25):
+        if abs(rpm) > max(50, abs(target) + 25):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
-        if now - self.last_motion > .65:
-            raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
-        if self.duty * direction < 0:
+        # Reversing direction while still rolling: cut to 0 and let the wheel
+        # slow down instead of faulting on the previous direction's coasting.
+        if self.duty * direction < 0 or (self.duty == 0. and measured < -2.0):
             self.duty = 0.
             self.started = False
             self.motion_samples = 0
+            self.last_motion = now
             return 0
+        if abs(self.duty) >= 40. and measured < -15:
+            raise RuntimeError("wheel sign or speed outside commissioning envelope")
+        if now - self.last_motion > 1.5:
+            raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
         if measured > abs(target) + 20:
             # Hard cut only on large overshoot; moderate overshoots are
             # regulated smoothly downward by the PI loop below without

@@ -46,8 +46,6 @@ class DryRunGate:
             error = "non-finite velocity"
         elif max(abs(vy), abs(vz), abs(wx), abs(wy)) > 1e-6:
             error = "velocity is not differential-drive motion"
-        elif vx < 0:
-            error = "reverse is not enabled in this commissioning profile"
         self.mark("command", at, error, observed_at=observed_at)
         self.request = tuple(0.0 if abs(v) <= 1e-6 else v for v in (vx, wz)) if not error else (0.0, 0.0)
 

@@ -76,7 +76,7 @@ def joystick_command(x, y, wheel_rpm=DEFAULT_WHEEL_RPM):
     limit = valid_wheel_rpm(wheel_rpm) * math.tau * WHEEL_RADIUS / 60
     # Scale partial stick travel, then keep both wheel targets within the
     # limit when combining forward and turn. Preserve curvature at saturation.
-    linear = max(0., -y) * limit
+    linear = -y * limit
     angular = -x * min(MAX_ANGULAR, 2 * limit / TRACK_WIDTH)
     peak = abs(linear) + abs(angular) * TRACK_WIDTH / 2
     scale = min(1., limit / peak) if peak else 1.
