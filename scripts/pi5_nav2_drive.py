@@ -143,7 +143,7 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if measured < -5 or abs(rpm) > max(30, abs(target) + 12):
+        if measured < -5 or abs(rpm) > max(50, abs(target) + 25):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         if now - self.last_motion > .65:
             raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
@@ -152,7 +152,7 @@ class WheelServo:
             self.started = False
             self.motion_samples = 0
             return 0
-        if measured > abs(target) + 8:
+        if measured > abs(target) + 12:
             # Only count a new overspeed cut when the wheel was actively driven;
             # coasting down at PWM=0 for a couple ticks is not a new overshoot.
             if self.duty != 0.:

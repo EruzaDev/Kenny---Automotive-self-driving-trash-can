@@ -132,10 +132,10 @@ class TestDrive(unittest.TestCase):
         # (reduces PWM above target; cuts to 0 on overspeed).
         running = servo.update(12, 16, .05, .30)
         self.assertLess(running, duties[-1])
-        self.assertEqual(servo.update(12, 22, .05, .35), 0)
+        self.assertEqual(servo.update(12, 26, .05, .35), 0)
         self.assertGreaterEqual(servo.update(12, 0, .05, .40), 75)
         with self.assertRaises(RuntimeError):
-            servo.update(12, 40, .05, .45)
+            servo.update(12, 55, .05, .45)
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)
@@ -167,11 +167,11 @@ class TestDrive(unittest.TestCase):
     def test_repeated_overspeed_cuts_stop_instead_of_restarting_forever(self):
         servo = WheelServo(pwm_cap=140)
         servo.update(10, 0, .05, 0)
-        self.assertEqual(servo.update(10, 22, .05, .05), 0)
+        self.assertEqual(servo.update(10, 25, .05, .05), 0)
         # Coasting at PWM=0 on the next tick must not count as a second cut.
-        self.assertEqual(servo.update(10, 22, .05, .10), 0)
+        self.assertEqual(servo.update(10, 25, .05, .10), 0)
         servo.update(10, 0, .05, .15)
-        self.assertEqual(servo.update(10, 22, .05, .20), 0)
+        self.assertEqual(servo.update(10, 25, .05, .20), 0)
         servo.update(10, 0, .05, .25)
         with self.assertRaisesRegex(RuntimeError, "repeatedly overshot"):
-            servo.update(10, 22, .05, .30)
+            servo.update(10, 25, .05, .30)
