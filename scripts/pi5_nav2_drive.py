@@ -153,13 +153,15 @@ class WheelServo:
             self.motion_samples = 0
             return 0
         if measured > abs(target) + 8:
-            self.overspeed_cuts += 1
+            # Only count a new overspeed cut when the wheel was actively driven;
+            # coasting down at PWM=0 for a couple ticks is not a new overshoot.
+            if self.duty != 0.:
+                self.overspeed_cuts += 1
             self.duty = 0.
             if self.overspeed_cuts > 2:
                 raise RuntimeError("wheel repeatedly overshot speed target; motion stopped")
-            # A deliberately cut wheel can coast to rest; a started servo's
-            # <=75 PWM holding duty may be insufficient to restart it.
-            # Allow one bounded breakaway ramp, not indefinite oscillation.
+            # A deliberately cut wheel can coast to rest; allow a bounded
+            # breakaway ramp, not indefinite oscillation.
             self.started = False
             self.motion_samples = 0
             self.last_motion = now

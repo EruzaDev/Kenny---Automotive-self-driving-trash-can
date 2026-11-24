@@ -166,8 +166,12 @@ class TestDrive(unittest.TestCase):
 
     def test_repeated_overspeed_cuts_stop_instead_of_restarting_forever(self):
         servo = WheelServo(pwm_cap=140)
-        self.assertEqual(servo.update(10, 22, .05, 0), 0)
-        servo.update(10, 0, .05, .05)
-        self.assertEqual(servo.update(10, 22, .05, .1), 0)
+        servo.update(10, 0, .05, 0)
+        self.assertEqual(servo.update(10, 22, .05, .05), 0)
+        # Coasting at PWM=0 on the next tick must not count as a second cut.
+        self.assertEqual(servo.update(10, 22, .05, .10), 0)
+        servo.update(10, 0, .05, .15)
+        self.assertEqual(servo.update(10, 22, .05, .20), 0)
+        servo.update(10, 0, .05, .25)
         with self.assertRaisesRegex(RuntimeError, "repeatedly overshot"):
-            servo.update(10, 22, .05, .15)
+            servo.update(10, 22, .05, .30)
