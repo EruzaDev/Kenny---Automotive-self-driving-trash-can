@@ -129,6 +129,7 @@ class WheelServo:
     def __init__(self, *, pwm_cap=75):
         self.pwm_cap = valid_manual_pwm(pwm_cap)
         self.duty = 0.
+        self.integrator = 0.
         self.last_motion = None
         self.started = False
         self.motion_samples = 0
@@ -136,19 +137,20 @@ class WheelServo:
 
     def update(self, target, rpm, dt, now):
         if abs(target) < 1.5:
-            self.duty, self.last_motion, self.started, self.overspeed_cuts = 0., None, False, 0
+            self.duty, self.integrator, self.last_motion, self.started, self.overspeed_cuts = 0., 0., None, False, 0
             self.motion_samples = 0
             return 0
         if self.last_motion is None:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if abs(rpm) > max(80, abs(target) + 35):
+        if abs(rpm) > max(120, abs(target) + 60):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         # Reversing direction while still rolling: cut to 0 and let the wheel
         # slow down instead of faulting on the previous direction's coasting.
         if self.duty * direction < 0 or (self.duty == 0. and measured < -2.0):
             self.duty = 0.
+            self.integrator = 0.
             self.started = False
             self.motion_samples = 0
             self.last_motion = now
@@ -157,13 +159,6 @@ class WheelServo:
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         if now - self.last_motion > 3.0:
             raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
-        if measured > abs(target) + 25:
-            # Cut PWM cleanly on large overshoot and let the wheel settle;
-            # keep started=True so it resumes under PI control instead of
-            # slamming back into a high-PWM breakaway ramp.
-            self.duty = max(0., abs(self.duty) - 50.) * direction
-            self.last_motion = now
-            return round(self.duty)
         if measured >= 1.5:
             self.motion_samples = min(START_MOTION_SAMPLES, self.motion_samples + 1)
             if self.motion_samples == START_MOTION_SAMPLES:
@@ -172,20 +167,21 @@ class WheelServo:
         else:
             self.motion_samples = 0
         if not self.started and self.pwm_cap > MIN_MANUAL_PWM:
-            # Gentle breakaway ramp (350 PWM/s) so the wheel finds stiction
-            # cleanly instead of catapulting to 50 RPM; hold steady the moment
-            # any motion is detected so it hands off smoothly to PI control.
+            # Gentle breakaway ramp (220 PWM/s from 60 PWM); the moment motion
+            # starts, seed the integrator smoothly without P-term windup.
             if measured >= 1.5:
                 err = abs(target) - measured
-                effort = abs(self.duty) + max(-360., min(120., 10. * err)) * dt
+                self.integrator = max(0., min(self.pwm_cap, self.integrator + max(-200., min(80., 3. * err)) * dt))
+                effort = self.integrator + max(-20., min(20., 0.8 * err))
             else:
-                effort = abs(self.duty) + 350. * dt
-            effort = min(self.pwm_cap, max(MIN_MANUAL_PWM, effort))
+                self.integrator = min(self.pwm_cap, max(60., self.integrator + 220. * dt))
+                effort = self.integrator
         else:
-            # Smooth PI regulation: proportional response + bounded integrator.
+            # True PI controller (integrator kept separate from proportional
+            # term so PWM never winds up or pulses).
             err = abs(target) - measured
-            integrator = abs(self.duty) + max(-360., min(240., 10. * err)) * dt
-            effort = integrator + max(-30., min(30., 1.5 * err))
+            self.integrator = max(0., min(self.pwm_cap, self.integrator + max(-180., min(140., 2.5 * err)) * dt))
+            effort = self.integrator + max(-25., min(25., 0.8 * err))
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
 

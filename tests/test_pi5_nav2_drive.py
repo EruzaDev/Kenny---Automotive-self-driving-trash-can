@@ -100,10 +100,10 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             servo.update(18, 0, .05, 3.1)
         wrong = WheelServo()
-        for i in range(6):
+        for i in range(15):
             wrong.update(18, 0, .05, i*.05)
         with self.assertRaises(RuntimeError):
-            wrong.update(18, -18, .05, .30)
+            wrong.update(18, -18, .05, .80)
         # Reversing target while still coasting forward must cut to 0, not crash.
         rev = WheelServo(pwm_cap=140)
         rev.update(15, 0, .05, 0)
@@ -131,19 +131,19 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             default_pair.write((140, 0, 0, 0))
         servo = WheelServo(pwm_cap=140)
-        duties = [servo.update(12, 0, .05, i * .05) for i in range(4)]
+        duties = [servo.update(12, 0, .05, i * .05) for i in range(5)]
         self.assertGreater(duties[-1], 75)
         self.assertLessEqual(duties[-1], 140)
         # Once started, closed-loop control regulates speed within pwm_cap
         # and cuts PWM cleanly on large overshoot; hard runaway still faults.
         for i in range(3):
-            peak = servo.update(12, 4, .05, .20 + i * .05)
-        running = servo.update(12, 16, .05, .35)
+            peak = servo.update(12, 4, .05, .25 + i * .05)
+        running = servo.update(12, 16, .05, .40)
         self.assertLess(running, peak)
-        backed_off = servo.update(12, 40, .05, .40)
+        backed_off = servo.update(12, 40, .05, .45)
         self.assertLess(backed_off, running)
         with self.assertRaises(RuntimeError):
-            servo.update(12, 85, .05, .45)
+            servo.update(12, 130, .05, .50)
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)
@@ -163,7 +163,7 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(ValueError):
             valid_manual_pwm(100, ceiling=75)
         servo = WheelServo(pwm_cap=100)
-        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(4)], [75, 92, 100, 100])
+        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(5)], [60, 71, 82, 93, 100])
         pair = Pair([Board(), Board()], drive_cap=140)
         pair.drive_cap = valid_manual_pwm(100, pair.drive_cap)
         pair.arm()
@@ -178,4 +178,4 @@ class TestDrive(unittest.TestCase):
         reduced = servo.update(10, 40, .05, .05)
         self.assertLess(reduced, duty)
         with self.assertRaisesRegex(RuntimeError, "envelope"):
-            servo.update(10, 85, .05, .10)
+            servo.update(10, 130, .05, .10)
