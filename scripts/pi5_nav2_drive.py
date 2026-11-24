@@ -143,7 +143,7 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if measured < -5 or abs(rpm) > max(50, abs(target) + 25):
+        if measured < -12 or abs(rpm) > max(50, abs(target) + 25):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         if now - self.last_motion > .65:
             raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")

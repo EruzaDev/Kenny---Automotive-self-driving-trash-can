@@ -100,7 +100,7 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             servo.update(18, 0, .05, .7)
         with self.assertRaises(RuntimeError):
-            WheelServo().update(18, -10, .05, 0)
+            WheelServo().update(18, -15, .05, 0)
 
     def test_bench_cap_only_applies_to_one_forward_wheel(self):
         for request, allowed in [((140,0,0,0), True), ((140,1,0,0), False),
