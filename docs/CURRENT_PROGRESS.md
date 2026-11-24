@@ -534,3 +534,51 @@ Motor power remains OFF; this is not autonomous-drive validation.
     (4-direction obstacle check), Step 4 (measured LiDAR height/transform),
     Step 5 (Collision Monitor + e-stop validation), and Step 6 (supervised
     low-speed floor drive).
+
+### Afternoon commissioning — 2026-11-24 (13:10–16:20)
+
+- **Step 3 (4-direction raw LiDAR validation, motors disarmed) passed:**
+  - Front 50 cm: `0.55–0.59 m` at `+8.3°` (8/8 scans).
+  - Left 50 cm: `0.51–0.53 m` at `−83°..−93°` (8/8 scans) — caught left↔right
+    scan inversion (`inverted: false`).
+  - Back 50 cm: `0.51–0.52 m` at `±180°` (8/8 scans).
+  - Right 50 cm: `0.57–0.58 m` at `+83°..+96°` (8/8 scans).
+- **Step 4 (LiDAR orientation & height update, `2f86e43`) passed:**
+  - Set `inverted: true` in `configs/pi5-lidar.yaml` (keeping `range_min: 0.1`
+    and `ignore_array: ""` untouched) and updated `laser_z:=0.27` (+5 cm) in
+    `scripts/pi5_launch_web_drive.bash`.
+  - Re-verified Left 50 cm: **`+84.7°..+96.7°` (`+90°`) at `0.48–0.49 m`**
+    (122 points across 6 scans) — standard ROS 2 `REP-103` verified.
+- **Floor driving breakthrough (smooth 42 RPM / 190 PWM floor motion achieved):**
+  - Found and reconnected the detached **Left L298N `ENB`** wire (`GPIO27`),
+    which had left `left front` unpowered during earlier floor attempts.
+  - Tuned XL4016 to **`13.5 V`** (5S LiPo at `20.0 V`, green CV LED on, CC
+    maxed clockwise) to compensate for L298N voltage drop on the 5 kg chassis.
+  - Applied and unit-tested (**34/34 tests passed**) software fixes across
+    `scripts/pi5_nav2_drive.py`, `scripts/pi5_web_debugger.py`,
+    `scripts/pi5_drive_dry_run.py`, `web/pi5_debugger.html`,
+    `configs/pi5-web-collision.yaml`, and `scripts/pi5_launch_web_drive.bash`:
+    - Named container cleanup on startup and Ctrl+C (`c4d52e5`).
+    - Explicit `190 PWM` commissioning ceiling (`a843b9c`, below `KENNY_SIDE_V3`
+      191 max) and removed post-startup 75 PWM hard chop (`7eb827d`).
+    - 3-point LiDAR speckle rejection (`min_points: 3`, `3421244`) while keeping
+      full 360° coverage and unchanged `0.45 m` / `0.35 m` stop radii.
+    - True separate-integrator PI controller in `WheelServo` fixing P-term
+      windup pulsing (`6d86551`), smooth direction reversals, recoverable disarm
+      on wheel fault (keeps `/odom` alive), and 4-way joystick control
+      (Forward/Reverse/Left/Right) up to `42 RPM / 1.50 rad/s` (`7bea322`,
+      `056ba4d`, `7e4fa89`).
+    - Joystick release (`pointerup`) now zeroes velocity without disarming
+      (`3ecb63e`).
+    - Isolated 1–2 tick encoder EMI glitch tolerance (`23428c6`, still halts on
+      sustained `>= 8` errors in 2 s or `> 2` in one tick).
+  - **Verified on floor:** Kenny drove smoothly at `42 RPM / 190 PWM` with
+    **zero motor stalls, zero wheel faults, and zero encoder errors**.
+- **Next steps:**
+  1. Test turning with `MAX_ANGULAR = 1.50 rad/s` (optionally with 1 layer of
+     smooth tape on one pair of tyres to reduce 4WD skid-steer drag).
+  2. Complete **Step 5** (formal Collision Monitor box-stop + STOP/e-stop
+     validation).
+  3. Run supervised manual mapping in the Web Debugger and save a complete,
+     verified room map (`map_saver_cli`), then proceed to Step 6 (supervised
+     low-speed autonomous navigation).
