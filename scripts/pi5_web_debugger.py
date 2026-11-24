@@ -21,7 +21,7 @@ else:
     from pi5_nav2_drive import MAX_MANUAL_PWM, valid_manual_pwm
 
 
-MAX_LINEAR = 0.08
+MAX_LINEAR = 0.18
 MAX_ANGULAR = 0.60
 MIN_WHEEL_RPM = 1
 MAX_WHEEL_RPM = math.floor(MAX_LINEAR * 60 / (math.tau * WHEEL_RADIUS))
