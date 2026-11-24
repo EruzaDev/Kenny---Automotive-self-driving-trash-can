@@ -137,9 +137,9 @@ class TestDrive(unittest.TestCase):
         # Once started, closed-loop control regulates speed within pwm_cap
         # and cuts PWM cleanly on large overshoot; hard runaway still faults.
         for i in range(3):
-            servo.update(12, 4, .05, .20 + i * .05)
+            peak = servo.update(12, 4, .05, .20 + i * .05)
         running = servo.update(12, 16, .05, .35)
-        self.assertLess(running, duties[-1])
+        self.assertLess(running, peak)
         backed_off = servo.update(12, 40, .05, .40)
         self.assertLess(backed_off, running)
         with self.assertRaises(RuntimeError):
