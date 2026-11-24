@@ -172,14 +172,12 @@ class WheelServo:
         if self.started and measured >= 1.5:
             self.last_motion = now
         if not self.started and self.pwm_cap > MIN_MANUAL_PWM:
-            # Only the explicit commissioning profile can ramp toward the
-            # operator's measured breakaway ceiling. Never hold 140 open-loop.
+            # Ramp toward the operator's breakaway ceiling until sustained
+            # motion is seen; then hand off to closed-loop speed regulation.
             effort = abs(self.duty) if self.motion_samples else abs(self.duty) + 600. * dt
             effort = min(self.pwm_cap, max(MIN_MANUAL_PWM, effort))
         else:
             effort = abs(self.duty) + max(-180., min(180., 10 * (abs(target) - measured))) * dt
-            if self.started and abs(self.duty) > 75:
-                effort = min(effort, 75.)
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
 

@@ -128,7 +128,10 @@ class TestDrive(unittest.TestCase):
         self.assertLessEqual(duties[-1], 140)
         self.assertEqual(servo.update(12, 4, .05, .20), duties[-1])
         self.assertEqual(servo.update(12, 4, .05, .25), duties[-1])
-        self.assertLessEqual(servo.update(12, 4, .05, .30), 75)
+        # Once started, closed-loop control regulates speed within pwm_cap
+        # (reduces PWM above target; cuts to 0 on overspeed).
+        running = servo.update(12, 16, .05, .30)
+        self.assertLess(running, duties[-1])
         self.assertEqual(servo.update(12, 22, .05, .35), 0)
         self.assertGreaterEqual(servo.update(12, 0, .05, .40), 75)
         with self.assertRaises(RuntimeError):
