@@ -38,6 +38,9 @@ args=(--rm --interactive --init --pull=never --network=host
       --user "${user_uid}:${user_gid}" --env HOME=/tmp
       --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}"
       --volume "$repo:/kenny:rw" --workdir /kenny)
+if [[ -n ${KENNY_CONTAINER_NAME:-} ]]; then
+    args+=(--name "$KENNY_CONTAINER_NAME")
+fi
 if [[ -t 0 && -t 1 ]]; then
     args+=(--tty)
 fi

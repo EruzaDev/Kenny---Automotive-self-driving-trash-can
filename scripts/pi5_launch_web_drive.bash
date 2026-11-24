@@ -48,10 +48,15 @@ sudo -v
 
 logdir="$repo/artifacts/pi5/web-drive-logs"
 mkdir -p "$logdir"
+containers=(kenny-wd-mapping kenny-wd-collision_monitor kenny-wd-lifecycle_manager kenny-wd-drive_bridge kenny-wd-web_debugger)
+# Remove any leftover web-drive containers from a previous run.
+sudo podman rm -f "${containers[@]}" >/dev/null 2>&1 || true
+
 pids=()
 cleanup() {
     trap - INT TERM EXIT
     printf '\nStopping Kenny web-drive stack...\n'
+    sudo podman rm -f "${containers[@]}" >/dev/null 2>&1 || true
     for pid in "${pids[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
@@ -63,7 +68,7 @@ trap cleanup INT TERM EXIT
 start() {
     local name=$1; shift
     printf 'Starting %s (log: %s/%s.log)\n' "$name" "$logdir" "$name"
-    "$@" >"$logdir/$name.log" 2>&1 &
+    KENNY_CONTAINER_NAME="kenny-wd-$name" "$@" >"$logdir/$name.log" 2>&1 &
     pids+=("$!")
 }
 
