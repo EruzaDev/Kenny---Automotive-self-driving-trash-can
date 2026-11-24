@@ -13,9 +13,9 @@ from scripts import pi5_web_debugger as module
 
 class JoystickTests(unittest.TestCase):
     def test_forward_only_with_limited_turn(self):
-        self.assertAlmostEqual(module.joystick_command(0, -1)[0], 12 * math.tau * module.WHEEL_RADIUS / 60)
-        self.assertAlmostEqual(module.joystick_command(0, 1)[0], -12 * math.tau * module.WHEEL_RADIUS / 60)
-        for rpm in (1, 12, 19):
+        self.assertAlmostEqual(module.joystick_command(0, -1)[0], 25 * math.tau * module.WHEEL_RADIUS / 60)
+        self.assertAlmostEqual(module.joystick_command(0, 1)[0], -25 * math.tau * module.WHEEL_RADIUS / 60)
+        for rpm in (1, 25, 42):
             for x, y in ((1, -1), (-1, -1), (1, 0), (0, -1), (0, 1)):
                 v, w = module.joystick_command(x, y, rpm)
                 wheel_peak = (abs(v) + abs(w) * module.TRACK_WIDTH / 2) * 60 / (math.tau * module.WHEEL_RADIUS)
@@ -29,7 +29,7 @@ class JoystickTests(unittest.TestCase):
         for coords in ((math.nan, 0), (0, math.inf), (2, 0), (True, 0), ("1", 0)):
             with self.subTest(coords=coords), self.assertRaises(ValueError):
                 module.joystick_command(*coords)
-        for rpm in (0, 20, True, "12", 12.5, math.inf):
+        for rpm in (0, 43, True, "12", 12.5, math.inf):
             with self.subTest(rpm=rpm), self.assertRaises(ValueError):
                 module.joystick_command(0, -1, rpm)
 
@@ -72,7 +72,7 @@ class HttpTests(unittest.TestCase):
             with urlopen(request) as reply:
                 self.assertEqual(reply.status, 200)
             self.assertTrue(state.stopped)
-            for data in (b'{}', b'{"wheel_rpm":20,"pwm_limit":100}',
+            for data in (b'{}', b'{"wheel_rpm":43,"pwm_limit":100}',
                          b'{"wheel_rpm":12,"pwm_limit":191}'):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(address + "/api/arm", data=data, headers=request.headers))

@@ -22,10 +22,10 @@ else:
 
 
 MAX_LINEAR = 0.08
-MAX_ANGULAR = 0.25
+MAX_ANGULAR = 0.60
 MIN_WHEEL_RPM = 1
 MAX_WHEEL_RPM = math.floor(MAX_LINEAR * 60 / (math.tau * WHEEL_RADIUS))
-DEFAULT_WHEEL_RPM = 12
+DEFAULT_WHEEL_RPM = 25
 DEADMAN_SECONDS = 0.25
 ASSET = Path(__file__).resolve().parents[1] / "web" / "pi5_debugger.html"
 ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts" / "pi5"

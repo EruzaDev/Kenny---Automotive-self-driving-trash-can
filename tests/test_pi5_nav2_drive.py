@@ -143,7 +143,7 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(servo.update(12, 35, .05, .35), 0)
         self.assertGreaterEqual(servo.update(12, 0, .05, .40), 75)
         with self.assertRaises(RuntimeError):
-            servo.update(12, 55, .05, .45)
+            servo.update(12, 70, .05, .45)
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)

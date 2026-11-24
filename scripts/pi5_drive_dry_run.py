@@ -6,8 +6,8 @@ import time
 
 
 FRESH_SECONDS = {"command": 0.20, "scan": 0.35, "odometry": 0.35}
-MAX_LINEAR = 0.10  # m/s, commissioning projection only.
-MAX_ANGULAR = 0.35  # rad/s.
+MAX_LINEAR = 0.18  # m/s (~42 RPM on 8 cm wheels; below 0.30 m/s policy cap).
+MAX_ANGULAR = 0.60  # rad/s (enough torque for 4-wheel skid-steer turns).
 WHEEL_RADIUS = 0.04  # Provisional.
 TRACK_WIDTH = 0.235  # Provisional.
 

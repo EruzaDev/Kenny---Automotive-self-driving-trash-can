@@ -42,8 +42,8 @@ button:disabled { opacity:.45; cursor:not-allowed } #stop { background:#b72f39; 
     <div class="stats">
       <div class="row"><button id="arm" disabled>Arm</button><button id="disarm">Disarm</button></div>
       <label for="rpm">Wheel RPM limit</label>
-      <input id="rpm" type="number" min="1" max="19" step="1" value="12" inputmode="numeric" required>
-      <small>1–19 RPM. Set before arming; this limits the requested speed, not measured wheel RPM.</small>
+      <input id="rpm" type="number" min="1" max="42" step="1" value="25" inputmode="numeric" required>
+      <small>1–42 RPM. Set before arming; this limits the requested speed, not measured wheel RPM.</small>
       <div class="row">
         <label for="pwm">PWM ceiling</label>
         <input id="pwm" type="range" min="75" max="190" step="1" value="190">
@@ -54,7 +54,7 @@ button:disabled { opacity:.45; cursor:not-allowed } #stop { background:#b72f39; 
       <div>Bridge: <strong id="bridge">—</strong></div>
       <div>LiDAR: <strong id="laserHealth">—</strong></div>
       <div>Odometry: <strong id="odomHealth">—</strong></div>
-      <small>Hold the stick to move. No reverse in this commissioning mode. Software STOP is not a physical E-stop.</small>
+      <small>Hold the stick to move (forward, reverse, left, right). Software STOP is not a physical E-stop.</small>
     </div></div></section>
   <section class="card"><h2>LiDAR · top-down</h2><canvas id="scan" width="640" height="380"></canvas><div id="range" class="muted">Waiting for scan…</div></section>
   <section class="card"><h2>RGB camera</h2><img id="rgb" class="video" alt="RGB camera unavailable"><div id="rgbHealth" class="muted">Waiting for RGB…</div></section>

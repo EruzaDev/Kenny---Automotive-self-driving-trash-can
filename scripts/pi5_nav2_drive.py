@@ -143,7 +143,7 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if abs(rpm) > max(50, abs(target) + 25):
+        if abs(rpm) > max(65, abs(target) + 25):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         # Reversing direction while still rolling: cut to 0 and let the wheel
         # slow down instead of faulting on the previous direction's coasting.
@@ -183,9 +183,11 @@ class WheelServo:
             effort = abs(self.duty) if self.motion_samples else abs(self.duty) + 600. * dt
             effort = min(self.pwm_cap, max(MIN_MANUAL_PWM, effort))
         else:
-            # Back off smoothly on overshoot (up to -360 PWM/s) while keeping
-            # gentle upward regulation (+180 PWM/s) so the wheel settles on target.
-            effort = abs(self.duty) + max(-360., min(180., 12 * (abs(target) - measured))) * dt
+            # Smooth PI regulation: proportional kick for fast joystick response
+            # plus bounded integrator to hold speed under 5 kg floor load.
+            err = abs(target) - measured
+            integrator = abs(self.duty) + max(-360., min(240., 12. * err)) * dt
+            effort = integrator + max(-35., min(35., 1.8 * err))
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
 
@@ -336,13 +338,23 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             targets = (current.left_rpm, current.left_rpm, current.right_rpm, current.right_rpm)
             duties = []
             last_pwm = (previous[0].pwm0, previous[0].pwm1, previous[1].pwm0, previous[1].pwm1)
+            servo_fault = None
             for wheel, servo, target, rpm, applied in zip(PHYSICAL_WHEELS, servos, targets, rpms, last_pwm):
                 try:
                     duties.append(servo.update(target, rpm, dt, now))
                 except RuntimeError as exc:
-                    raise RuntimeError(f"{wheel}: {exc} (target {target:.1f} RPM, "
-                                       f"measured {rpm:.1f} RPM, last PWM {applied})") from exc
-            states = pair.write(tuple(duties))
+                    servo_fault = f"{wheel}: {exc} (target {target:.1f} RPM, measured {rpm:.1f} RPM, last PWM {applied})"
+                    break
+            if servo_fault is not None:
+                # Disarm cleanly and keep /odom + bridge alive so the operator
+                # can re-arm without restarting all five containers.
+                pair.halt()
+                gate.set_enabled(False, now)
+                servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
+                node.get_logger().warning(f"Drive disarmed on wheel fault: {servo_fault}")
+                states = tuple(poll(link) for link in pair.links)
+            else:
+                states = pair.write(tuple(duties))
         else:
             if pair.armed:
                 pair.halt()
