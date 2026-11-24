@@ -69,7 +69,7 @@ start() {
 
 start mapping bash "$repo/scripts/pi5_ros2_container.bash" --camera --lidar "$lidar" \
     ros2 launch scripts/pi5_web_mapping.launch.py \
-    laser_x:=0 laser_y:=0 laser_z:=0.22 \
+    laser_x:=0 laser_y:=0 laser_z:=0.27 \
     laser_roll:=0 laser_pitch:=0 laser_yaw:=0
 
 sleep 2

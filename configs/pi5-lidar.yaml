@@ -19,7 +19,9 @@ ydlidar_ros2_driver_node:
     abnormal_check_count: 4
     fixed_resolution: false
     reversion: false
-    inverted: false
+    # Step 3 4-direction check (2026-11-24) measured Left=-90deg, Right=+90deg
+    # with inverted=false; inverted=true restores standard ROS CCW (+90=Left).
+    inverted: true
     auto_reconnect: true
     support_motor_dtr: true
     angle_max: 180.0
