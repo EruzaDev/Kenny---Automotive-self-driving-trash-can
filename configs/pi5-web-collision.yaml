@@ -22,7 +22,9 @@ collision_monitor:
       type: circle
       radius: 0.45
       action_type: stop
-      min_points: 1
+      # Reject isolated 1-2 ray triangulation-LiDAR speckles while keeping
+      # full 360-deg coverage and the unchanged 0.45 m stop radius.
+      min_points: 3
       enabled: true
       visualize: true
     stop_pub_timeout: 2.0

@@ -236,7 +236,9 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
         now = time.monotonic()
         sampled, error = time_of(msg.header, now, .35)
         valid = [r for r in msg.ranges if math.isfinite(r) and msg.range_min <= r <= msg.range_max]
-        if msg.header.frame_id != "laser_frame" or len(valid) < 16 or min(valid) < .35:
+        # Require >=3 close rays to reject isolated 1-2 ray optical speckles
+        # without masking angles or shrinking the 0.35 m commissioning radius.
+        if msg.header.frame_id != "laser_frame" or len(valid) < 16 or sum(r < .35 for r in valid) >= 3:
             error = "scan invalid or obstacle inside commissioning stop radius"
         gate.mark("scan", sampled, error, observed_at=now)
 
