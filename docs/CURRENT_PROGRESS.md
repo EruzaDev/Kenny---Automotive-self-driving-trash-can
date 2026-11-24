@@ -485,3 +485,15 @@ Motor power remains OFF; this is not autonomous-drive validation.
 - Added `scripts/pi5_four_wheel_pulse.py`: one bounded raised-wheel pulse of all
   four motors at 75 PWM (≤0.40 s), stopping on reverse direction, encoder
   error, PWM mismatch or 30 RPM. Logic dry-run tested with simulated boards.
+- **Four-wheel raised tests passed:**
+  - First 4-wheel pulse caught a loose wire on **left front (L M2)** (0 ticks);
+    after reseating it and raising CC further, all four wheels spun forward
+    together to 29–35 RPM in 0.30 s (0 errors, 0 misses).
+  - Sustained **1-revolution (1,320-tick) raised spin** (`--revolutions 1.0`,
+    2.80 s, 56 samples, max 75 PWM): all four wheels completed a full rotation
+    cleanly — left rear 1,527, left front 1,361, right rear 1,498, right front
+    1,455 ticks (target + coast), **zero encoder errors** (including right rear
+    C0), zero missed replies, both boards disarmed at zero PWM.
+  - Note: XL4016 output measured **13 V** (slightly high; dial CV back to
+    12.0 V before floor driving). Right rear showed higher breakaway friction
+    (~70–75 PWM) than the other three (~20–30 PWM) during a slow ramp.
