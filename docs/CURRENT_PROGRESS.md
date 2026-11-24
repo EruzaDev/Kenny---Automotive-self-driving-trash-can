@@ -498,9 +498,15 @@ Motor power remains OFF; this is not autonomous-drive validation.
     12.0 V before floor driving). Right rear showed higher breakaway friction
     (~70–75 PWM) than the other three (~20–30 PWM) during a slow ramp.
 - **Sensors reconnected & verified (2026-11-24 11:44):**
-  - Left ESP32: `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.2:1.0-port0`
-  - Right ESP32: `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0`
-  - LiDAR: `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0`
-  - Astra Pro: both `2bc5:0501` (RGB) and `2bc5:0403` (depth) enumerated.
-  - Updated `configs/pi5-lidar.yaml` and `configs/systemd/kenny.env` to the new
-    LiDAR `by-path` link.
+  - First web-drive floor attempt stopped on two things: LiDAR safety gate
+    (`< 0.35 m` obstacle in scan) and a missed `STATUS` reply on the Left ESP32
+    while it was on the `Huasheng` USB 2.0 hub (same hub fault seen on Right
+    ESP32 the day before).
+  - Moved **both ESP32s to direct Pi 5 USB ports** (Astra Pro + LiDAR on hub):
+    - Left ESP32 (direct): `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1:1.0-port0`
+    - Right ESP32 (direct): `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0`
+    - LiDAR (hub 2.4): `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0`
+    - Astra Pro: enumerated on hub (note: negotiated at 12 Mbps through the
+      daisy-chained hub; LiDAR + both ESP32s are unaffected).
+  - Updated `configs/pi5-lidar.yaml`, `configs/systemd/kenny.env`, and
+    `scripts/pi5_launch_web_drive.bash`.

@@ -31,7 +31,7 @@ if (( EUID == 0 )); then
 fi
 
 lidar=${KENNY_LIDAR_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0}
-left=${KENNY_LEFT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.2:1.0-port0}
+left=${KENNY_LEFT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1:1.0-port0}
 right=${KENNY_RIGHT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0}
 
 for label_path in "LiDAR:$lidar" "Left ESP32:$left" "Right ESP32:$right"; do
