@@ -510,3 +510,27 @@ Motor power remains OFF; this is not autonomous-drive validation.
       daisy-chained hub; LiDAR + both ESP32s are unaffected).
   - Updated `configs/pi5-lidar.yaml`, `configs/systemd/kenny.env`, and
     `scripts/pi5_launch_web_drive.bash`.
+- **LiDAR physical mount raise (+5 cm) & Step 1 raw scan validation (2026-11-24 12:10–12:53, motors disarmed):**
+  - Moving both ESP32s to direct Pi ports eliminated serial `STATUS` dropouts
+    (`bridge_ready: True`, `odom_age: 0.00–0.05 s`, 0 timeouts).
+  - Putting Astra Pro on the `Huasheng` USB 2.0 hub downgraded it to USB 1.1
+    (12 Mbps), causing `astra_camera_node` to exit `-11` (`set uvc ctrl error
+    Invalid mode`). Needs a direct Pi port or a USB 3.0 hub when camera feed is
+    required; LiDAR + both ESP32s are unaffected.
+  - Before raising the LiDAR, a persistent `0.11–0.18 m` false obstacle at
+    `+89°..+91°` blocked driving. Raising the LiDAR physically by **5 cm**
+    (no angle masking, no threshold changes) completely eliminated `+89°..+91°`
+    (sector now reads `1.99 m`).
+  - A secondary intermittent ray at `+43°..+47°` (`0.23–0.48 m`) shifted to
+    `+128.9°` when Kenny was rotated ~90°, proving it was an external room
+    light/reflection source; shading/clearing that direction eliminated it.
+  - Final 5-second high-rate check (96 polls, motors disarmed, `203–234` valid
+    points/scan): 358° of the scan is clean (`nearest 0.90–1.43 m`), except a
+    remaining 2°-wide close return at **`0.11–0.14 m, −174.5° to −175.6°`**
+    (26/96 polls, causing 6 `KennyStop` triggers in Collision Monitor).
+  - **Next (still on Step 1):** physically clear whatever wire/part is at
+    `−175°` (~12 cm behind the LiDAR), re-verify 0 detections `< 0.45 m` and
+    0 `KennyStop` triggers, then proceed one step at a time through Step 3
+    (4-direction obstacle check), Step 4 (measured LiDAR height/transform),
+    Step 5 (Collision Monitor + e-stop validation), and Step 6 (supervised
+    low-speed floor drive).
