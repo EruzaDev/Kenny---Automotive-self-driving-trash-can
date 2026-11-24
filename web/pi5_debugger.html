@@ -156,7 +156,7 @@ async function refresh() {
     const boardsReady=s.boards&&s.boards.age<.35&&
       Object.keys(s.boards).filter(name=>name!=='age').length===2&&
       Object.entries(s.boards).filter(([name])=>name!=='age').every(([,b])=>
-        ['armed','pwm0','pwm1','errors0','errors1'].every(key=>Number(b[key])===0));
+        ['armed','pwm0','pwm1'].every(key=>Number(b[key])===0));
     $('arm').disabled=armed||arming||data.arm_pending||!boardsReady||!data.bridge_ready||!data.joystick_available||!s.lidar||s.lidar.age>.35||!s.odom||s.odom.age>.35;
     $('bridge').textContent=data.bridge_ready?'Ready':'Offline';
     health(s,'lidar',.35,'laserHealth');health(s,'odom',.35,'odomHealth');

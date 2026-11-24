@@ -225,6 +225,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
     servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
     previous, rpms, last_tick = None, [0.] * 4, time.monotonic()
     reported_fault = None
+    encoder_error_events = []
     watchdog_verified = not watchdog_on_arm
     configured_pwm_ceiling = pair.drive_cap
 
@@ -363,8 +364,20 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
         sampled = time.monotonic()
         if sampled - now > .15:
             raise RuntimeError("wheel pair sample exceeded deadline")
-        ticks = [checked_ticks(s, previous[i] if previous else None, signs, 1320, dashboard=True)
-                 for i,(s,signs) in enumerate(zip(states, ((-1,-1),(1,1))))]
+        ticks = [checked_ticks(s, previous[i] if previous else None, signs, 1320,
+                               dashboard=True, max_error_delta=2)
+                 for i, (s, signs) in enumerate(zip(states, ((-1, -1), (1, 1))))]
+        if previous:
+            step_errors = sum((s.errors0 - old.errors0) + (s.errors1 - old.errors1)
+                              for s, old in zip(states, previous))
+            if step_errors > 0:
+                encoder_error_events.append((sampled, step_errors))
+                encoder_error_events[:] = [(t, c) for t, c in encoder_error_events if sampled - t <= 2.0]
+                recent = sum(c for _, c in encoder_error_events)
+                node.get_logger().warning(
+                    f"Isolated encoder EMI glitch (+{step_errors}, {recent} in last 2 s)")
+                if recent >= 8:
+                    raise RuntimeError("sustained encoder errors; odometry stopped")
         if previous:
             # Physical motor order: left C0,C1; right C1,C0.
             rpms = []

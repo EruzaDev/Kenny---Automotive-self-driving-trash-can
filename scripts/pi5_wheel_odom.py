@@ -79,14 +79,15 @@ def identify_board(link):
                 raise
 
 
-def checked_ticks(current, previous, signs, counts_per_rev, *, dashboard=False):
+def checked_ticks(current, previous, signs, counts_per_rev, *, dashboard=False, max_error_delta=0):
     if not dashboard and (current.armed or current.pwm0 or current.pwm1):
         raise RuntimeError("wheel board armed or reporting nonzero PWM; commissioning stopped")
     if previous is not None:
         elapsed_ms = current.uptime - previous.uptime
         if not 0 < elapsed_ms <= 500:
             raise RuntimeError("wheel board reset or status is stale; odometry stopped")
-        if (current.errors0, current.errors1) != (previous.errors0, previous.errors1):
+        d0, d1 = current.errors0 - previous.errors0, current.errors1 - previous.errors1
+        if d0 < 0 or d1 < 0 or d0 > max_error_delta or d1 > max_error_delta:
             raise RuntimeError("encoder error counter changed; odometry stopped")
         limit = counts_per_rev * 6 * elapsed_ms / 1000 + 4  # Reject jumps, not a speed controller.
         if max(abs(current.c0 - previous.c0), abs(current.c1 - previous.c1)) > limit:
