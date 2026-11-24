@@ -456,3 +456,32 @@ Motor power remains OFF; this is not autonomous-drive validation.
   4. Validate Collision Monitor stopping distance, physical e-stop, full-area
      supervised mapping, Pi-side localization/ArUco, cliff hardware, and
      shadow-mode evaluation before any unattended driving.
+
+### Motor-stall root cause — 2026-11-24 (late morning)
+
+- Power chain: **5S LiPo (21.0 V full)** → **single XL4016 buck** (CV + CC
+  trimmers) → both L298N `VS`. At rest: buck output 11.5 V, left and right
+  L298N `VS` both 11.5 V (no wiring drop).
+- **USB layout changed after re-plugging:** left ESP32 =
+  `/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.2:1.0-port0` (hub),
+  right ESP32 = `/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0`
+  (direct). Confirmed by a read-only left-rear hand spin (left C0 −10,578,
+  right unchanged, 0 errors, 0 misses). LiDAR and Astra were **not connected**
+  at this time, so `configs/pi5-lidar.yaml`'s hub-2.1 path must be re-verified
+  when they are plugged back in.
+- Raised-wheel **left-rear-only 75 PWM pulse** (`pi5_left_m1_diagnostic.py`):
+  wheel accelerated cleanly to 31.8 RPM in 0.35 s (stopped by the 30 RPM bench
+  limit), correct direction, no errors. Motor, L298N channel, encoder and ESP32
+  are healthy unloaded.
+- During that single unloaded pulse the **XL4016 output fell to ~7–8 V and its
+  CC (current-limit) LED lit.** The buck's constant-current limit is set far too
+  low; with four loaded motors the supply collapses, explaining the floor stall
+  at 140 PWM. Fix: raise the XL4016 CC limit (and fuse the battery output), then
+  repeat the pulse and a four-wheel raised test while watching the output.
+- **CC limit raised** (CC trimmer turned ~10 turns clockwise). Repeated
+  left-rear 75 PWM pulse: XL4016 output now dips only to **~10–11 V** and the
+  **CC LED stays off** (previously 7–8 V with CC LED on). Encoder response
+  unchanged (113–129 ticks / 31–34 RPM at 0.35 s, 0 errors).
+- Added `scripts/pi5_four_wheel_pulse.py`: one bounded raised-wheel pulse of all
+  four motors at 75 PWM (≤0.40 s), stopping on reverse direction, encoder
+  error, PWM mismatch or 30 RPM. Logic dry-run tested with simulated boards.
