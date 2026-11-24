@@ -97,9 +97,10 @@ function move(event) {
   const rect=pad.getBoundingClientRect(), x=((event.clientX-rect.left)/rect.width-.5)*2, y=((event.clientY-rect.top)/rect.height-.5)*2;
   const size=Math.max(1,Math.hypot(x,y)); stick={x:x/size,y:y/size}; drawPad();
 }
+function releaseStick() { held=false; stick={x:0,y:0}; drawPad(); if(armed) post('drive',{x:0,y:0}).catch(()=>{}); }
 pad.addEventListener('pointerdown',e=>{if(!armed)return;held=true;pad.setPointerCapture(e.pointerId);move(e)});
 pad.addEventListener('pointermove',move);
-for(const type of ['pointerup','pointercancel','lostpointercapture']) pad.addEventListener(type,stop);
+for(const type of ['pointerup','pointercancel','lostpointercapture']) pad.addEventListener(type,releaseStick);
 window.addEventListener('blur',stop);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
 $('stop').addEventListener('click',stop);
