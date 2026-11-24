@@ -152,16 +152,15 @@ class WheelServo:
             self.started = False
             self.motion_samples = 0
             return 0
-        if measured > abs(target) + 12:
-            # Only count a new overspeed cut when the wheel was actively driven;
-            # coasting down at PWM=0 for a couple ticks is not a new overshoot.
+        if measured > abs(target) + 20:
+            # Hard cut only on large overshoot; moderate overshoots are
+            # regulated smoothly downward by the PI loop below without
+            # resetting into the breakaway ramp (which caused bang-bang cycling).
             if self.duty != 0.:
                 self.overspeed_cuts += 1
             self.duty = 0.
             if self.overspeed_cuts > 2:
                 raise RuntimeError("wheel repeatedly overshot speed target; motion stopped")
-            # A deliberately cut wheel can coast to rest; allow a bounded
-            # breakaway ramp, not indefinite oscillation.
             self.started = False
             self.motion_samples = 0
             self.last_motion = now
@@ -179,7 +178,9 @@ class WheelServo:
             effort = abs(self.duty) if self.motion_samples else abs(self.duty) + 600. * dt
             effort = min(self.pwm_cap, max(MIN_MANUAL_PWM, effort))
         else:
-            effort = abs(self.duty) + max(-180., min(180., 10 * (abs(target) - measured))) * dt
+            # Back off smoothly on overshoot (up to -360 PWM/s) while keeping
+            # gentle upward regulation (+180 PWM/s) so the wheel settles on target.
+            effort = abs(self.duty) + max(-360., min(180., 12 * (abs(target) - measured))) * dt
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
 
