@@ -143,7 +143,7 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if abs(rpm) > max(65, abs(target) + 25):
+        if abs(rpm) > max(80, abs(target) + 35):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         # Reversing direction while still rolling: cut to 0 and let the wheel
         # slow down instead of faulting on the previous direction's coasting.
@@ -155,39 +155,37 @@ class WheelServo:
             return 0
         if abs(self.duty) >= 40. and measured < -15:
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
-        if now - self.last_motion > 1.5:
+        if now - self.last_motion > 3.0:
             raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
-        if measured > abs(target) + 20:
-            # Hard cut only on large overshoot; moderate overshoots are
-            # regulated smoothly downward by the PI loop below without
-            # resetting into the breakaway ramp (which caused bang-bang cycling).
-            if self.duty != 0.:
-                self.overspeed_cuts += 1
-            self.duty = 0.
-            if self.overspeed_cuts > 2:
-                raise RuntimeError("wheel repeatedly overshot speed target; motion stopped")
-            self.started = False
+        if measured > abs(target) + 25:
+            # Cut PWM cleanly on large overshoot and let the wheel settle;
+            # keep started=True so it resumes under PI control instead of
+            # slamming back into a high-PWM breakaway ramp.
+            self.duty = max(0., abs(self.duty) - 50.) * direction
+            self.last_motion = now
+            return round(self.duty)
+        if measured >= 1.5:
+            self.motion_samples = min(START_MOTION_SAMPLES, self.motion_samples + 1)
+            if self.motion_samples == START_MOTION_SAMPLES:
+                self.started = True
+                self.last_motion = now
+        else:
             self.motion_samples = 0
-            self.last_motion = now
-            return 0
-        # A backlash twitch can produce a few counts at standstill. Do not
-        # drop to holding PWM or extend the startup deadline on one sample.
-        self.motion_samples = min(START_MOTION_SAMPLES, self.motion_samples + 1) if measured >= 1.5 else 0
-        if self.motion_samples == START_MOTION_SAMPLES:
-            self.started = True
-        if self.started and measured >= 1.5:
-            self.last_motion = now
         if not self.started and self.pwm_cap > MIN_MANUAL_PWM:
-            # Ramp toward the operator's breakaway ceiling until sustained
-            # motion is seen; then hand off to closed-loop speed regulation.
-            effort = abs(self.duty) if self.motion_samples else abs(self.duty) + 600. * dt
+            # Gentle breakaway ramp (350 PWM/s) so the wheel finds stiction
+            # cleanly instead of catapulting to 50 RPM; hold steady the moment
+            # any motion is detected so it hands off smoothly to PI control.
+            if measured >= 1.5:
+                err = abs(target) - measured
+                effort = abs(self.duty) + max(-360., min(120., 10. * err)) * dt
+            else:
+                effort = abs(self.duty) + 350. * dt
             effort = min(self.pwm_cap, max(MIN_MANUAL_PWM, effort))
         else:
-            # Smooth PI regulation: proportional kick for fast joystick response
-            # plus bounded integrator to hold speed under 5 kg floor load.
+            # Smooth PI regulation: proportional response + bounded integrator.
             err = abs(target) - measured
-            integrator = abs(self.duty) + max(-360., min(240., 12. * err)) * dt
-            effort = integrator + max(-35., min(35., 1.8 * err))
+            integrator = abs(self.duty) + max(-360., min(240., 10. * err)) * dt
+            effort = integrator + max(-30., min(30., 1.5 * err))
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
 

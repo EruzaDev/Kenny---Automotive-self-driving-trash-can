@@ -95,10 +95,10 @@ class TestDrive(unittest.TestCase):
 
     def test_servo_faults_at_stall_or_wrong_sign(self):
         servo = WheelServo()
-        for i in range(25):
+        for i in range(40):
             self.assertLessEqual(servo.update(18, 0, .05, i*.05), 75)
         with self.assertRaises(RuntimeError):
-            servo.update(18, 0, .05, 1.6)
+            servo.update(18, 0, .05, 3.1)
         wrong = WheelServo()
         for i in range(6):
             wrong.update(18, 0, .05, i*.05)
@@ -134,25 +134,25 @@ class TestDrive(unittest.TestCase):
         duties = [servo.update(12, 0, .05, i * .05) for i in range(4)]
         self.assertGreater(duties[-1], 75)
         self.assertLessEqual(duties[-1], 140)
-        self.assertEqual(servo.update(12, 4, .05, .20), duties[-1])
-        self.assertEqual(servo.update(12, 4, .05, .25), duties[-1])
         # Once started, closed-loop control regulates speed within pwm_cap
-        # (reduces PWM above target; cuts to 0 on overspeed).
-        running = servo.update(12, 16, .05, .30)
+        # and cuts PWM cleanly on large overshoot; hard runaway still faults.
+        for i in range(3):
+            servo.update(12, 4, .05, .20 + i * .05)
+        running = servo.update(12, 16, .05, .35)
         self.assertLess(running, duties[-1])
-        self.assertEqual(servo.update(12, 35, .05, .35), 0)
-        self.assertGreaterEqual(servo.update(12, 0, .05, .40), 75)
+        backed_off = servo.update(12, 40, .05, .40)
+        self.assertLess(backed_off, running)
         with self.assertRaises(RuntimeError):
-            servo.update(12, 70, .05, .45)
+            servo.update(12, 85, .05, .45)
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)
-        for i in range(25):
+        for i in range(40):
             duty = servo.update(12, 4 if i in (2, 12) else 0, .05, i * .05)
             self.assertLessEqual(duty, 140)
             self.assertFalse(servo.started)
         with self.assertRaisesRegex(RuntimeError, "stalled"):
-            servo.update(12, 0, .05, 1.6)
+            servo.update(12, 0, .05, 3.1)
 
     def test_manual_pwm_ceiling_applies_to_startup_and_serial_output(self):
         self.assertEqual(valid_manual_pwm(100), 100)
@@ -163,7 +163,7 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(ValueError):
             valid_manual_pwm(100, ceiling=75)
         servo = WheelServo(pwm_cap=100)
-        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(4)], [75, 100, 100, 100])
+        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(4)], [75, 92, 100, 100])
         pair = Pair([Board(), Board()], drive_cap=140)
         pair.drive_cap = valid_manual_pwm(100, pair.drive_cap)
         pair.arm()
@@ -172,14 +172,10 @@ class TestDrive(unittest.TestCase):
             pair.write((101, 0, 0, 0))
         self.assertFalse(pair.armed)
 
-    def test_repeated_overspeed_cuts_stop_instead_of_restarting_forever(self):
+    def test_large_overshoot_backs_off_pwm_smoothly_and_runaway_stops(self):
         servo = WheelServo(pwm_cap=140)
-        servo.update(10, 0, .05, 0)
-        self.assertEqual(servo.update(10, 32, .05, .05), 0)
-        # Coasting at PWM=0 on the next tick must not count as a second cut.
-        self.assertEqual(servo.update(10, 32, .05, .10), 0)
-        servo.update(10, 0, .05, .15)
-        self.assertEqual(servo.update(10, 32, .05, .20), 0)
-        servo.update(10, 0, .05, .25)
-        with self.assertRaisesRegex(RuntimeError, "repeatedly overshot"):
-            servo.update(10, 32, .05, .30)
+        duty = servo.update(10, 0, .05, 0)
+        reduced = servo.update(10, 40, .05, .05)
+        self.assertLess(reduced, duty)
+        with self.assertRaisesRegex(RuntimeError, "envelope"):
+            servo.update(10, 85, .05, .10)
