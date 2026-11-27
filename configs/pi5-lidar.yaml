@@ -4,9 +4,9 @@ ydlidar_ros2_driver_node:
   ros__parameters:
     # All three CP2102 adapters (LiDAR + both ESP32s) advertise the same
     # serial number, so /dev/serial/by-id is ambiguous. Use the physical
-    # USB path: LiDAR on hcd.1 hub port 2.4 (2026-11-24 layout). Re-verify
+    # USB path: LiDAR on hcd.1 hub port 2.3 (2026-11-24 layout). Re-verify
     # after any re-cabling; KENNY_LIDAR_PORT overrides this value.
-    port: /dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.4:1.0-port0
+    port: /dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.3:1.0-port0
     frame_id: laser_frame
     ignore_array: ""
     baudrate: 115200
@@ -18,7 +18,9 @@ ydlidar_ros2_driver_node:
     sample_rate: 3
     abnormal_check_count: 4
     fixed_resolution: false
-    reversion: false
+    # LiDAR is mounted facing backward (180 deg); reversion=true rotates /scan
+    # by 180 deg so 0 deg is Kenny's physical front across ROS and the debugger.
+    reversion: true
     # Step 3 4-direction check (2026-11-24) measured Left=-90deg, Right=+90deg
     # with inverted=false; inverted=true restores standard ROS CCW (+90=Left).
     inverted: true

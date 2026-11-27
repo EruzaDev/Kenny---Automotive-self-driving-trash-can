@@ -135,7 +135,7 @@ class WheelServo:
         self.motion_samples = 0
         self.overspeed_cuts = 0
 
-    def update(self, target, rpm, dt, now):
+    def update(self, target, rpm, dt, now, *, stall_seconds=3.0):
         if abs(target) < 1.5:
             self.duty, self.integrator, self.last_motion, self.started, self.overspeed_cuts = 0., 0., None, False, 0
             self.motion_samples = 0
@@ -144,7 +144,7 @@ class WheelServo:
             self.last_motion = now
         direction = math.copysign(1, target)
         measured = direction * rpm
-        if abs(rpm) > max(120, abs(target) + 60):
+        if abs(rpm) > max(220, abs(target) + 90):
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
         # Reversing direction while still rolling: cut to 0 and let the wheel
         # slow down instead of faulting on the previous direction's coasting.
@@ -157,8 +157,10 @@ class WheelServo:
             return 0
         if abs(self.duty) >= 40. and measured < -15:
             raise RuntimeError("wheel sign or speed outside commissioning envelope")
-        if now - self.last_motion > 3.0:
+        if now - self.last_motion > stall_seconds:
             raise RuntimeError("wheel stalled or did not start within commissioning PWM limit")
+        if self.started and measured >= 1.0:
+            self.last_motion = now
         if measured >= 1.5:
             self.motion_samples = min(START_MOTION_SAMPLES, self.motion_samples + 1)
             if self.motion_samples == START_MOTION_SAMPLES:
@@ -167,14 +169,14 @@ class WheelServo:
         else:
             self.motion_samples = 0
         if not self.started and self.pwm_cap > MIN_MANUAL_PWM:
-            # Gentle breakaway ramp (220 PWM/s from 60 PWM); the moment motion
-            # starts, seed the integrator smoothly without P-term windup.
+            # Snappy breakaway ramp (450 PWM/s from 90 PWM) so all 4 wheels
+            # break skid-steer static friction together; once moving, seed PI.
             if measured >= 1.5:
                 err = abs(target) - measured
                 self.integrator = max(0., min(self.pwm_cap, self.integrator + max(-200., min(80., 3. * err)) * dt))
                 effort = self.integrator + max(-20., min(20., 0.8 * err))
             else:
-                self.integrator = min(self.pwm_cap, max(60., self.integrator + 220. * dt))
+                self.integrator = min(self.pwm_cap, max(90., self.integrator + 450. * dt))
                 effort = self.integrator
         else:
             # True PI controller (integrator kept separate from proportional
@@ -184,6 +186,52 @@ class WheelServo:
             effort = self.integrator + max(-25., min(25., 0.8 * err))
         self.duty = direction * min(self.pwm_cap, max(0., effort))
         return round(self.duty)
+
+
+def ramp_targets(current_targets, desired_targets, dt, *, accel_rpm_s=300.0, decel_rpm_s=450.0):
+    """Slew-rate limit wheel RPM targets for smooth turn entry, exit, and reversals."""
+    if dt <= 0:
+        return desired_targets
+    ramped = []
+    for cur, des in zip(current_targets, desired_targets):
+        if abs(des) < 1.5:
+            # Crisp stop when joystick is released.
+            step = decel_rpm_s * dt
+            ramped.append(0.0 if abs(cur) <= step else cur - math.copysign(step, cur))
+            continue
+        delta = des - cur
+        rate = decel_rpm_s if (cur * des < 0 or abs(des) < abs(cur)) else accel_rpm_s
+        step = rate * dt
+        ramped.append(des if abs(delta) <= step else cur + math.copysign(step, delta))
+    return tuple(ramped)
+
+
+def sync_wheel_targets(targets, rpms):
+    """Match left/right wheel speeds once all 4 wheels have broken away.
+
+    Never throttles any wheel while any wheel is still breaking static friction
+    (< 5 RPM), so all 4 wheels receive full simultaneous power on skid-steer
+    turns. Once moving, gently caps the faster side to match the slower side
+    without ever dropping below 60% authority.
+    """
+    if len(targets) != 4 or len(rpms) != 4 or not all(abs(t) >= 1.5 for t in targets):
+        return targets
+    actual = [max(0.0, math.copysign(1.0, t) * r) for t, r in zip(targets, rpms)]
+    if min(actual) < 5.0:
+        return targets
+    ratios = [a / abs(t) for a, t in zip(actual, targets)]
+    left_ratio = 0.5 * (ratios[0] + ratios[1])
+    right_ratio = 0.5 * (ratios[2] + ratios[3])
+    synced = []
+    for i, t in enumerate(targets):
+        is_left = i < 2
+        own_side = left_ratio if is_left else right_ratio
+        other_side = right_ratio if is_left else left_ratio
+        cap = 1.0
+        if own_side > other_side + 0.05:
+            cap = min(cap, max(0.60, other_side + 0.05))
+        synced.append(math.copysign(abs(t) * cap, t))
+    return tuple(synced)
 
 
 def prepare_nav2_enable(gate, publishers, now):
@@ -219,17 +267,28 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
     gate = DryRunGate()
     integrator = DifferentialDriveOdometry(WHEEL_RADIUS, TRACK_WIDTH, 1320)
     servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
-    previous, rpms, last_tick = None, [0.] * 4, time.monotonic()
+    previous, rpms, smooth_rpms, ramped_targets, last_tick = None, [0.] * 4, [0.] * 4, (0.,) * 4, time.monotonic()
     reported_fault = None
     encoder_error_events = []
     watchdog_verified = not watchdog_on_arm
     configured_pwm_ceiling = pair.drive_cap
+    manual_force = False
 
     def time_of(header, now, limit):
         age = (node.get_clock().now().nanoseconds - header.stamp.sec * 10**9 - header.stamp.nanosec) / 1e9
         return now - max(age, 0.), None if -.025 <= age <= limit else "stale timestamp"
 
     def command(msg):
+        if manual_force:
+            return
+        now = time.monotonic()
+        sampled, error = time_of(msg.header, now, .20)
+        v, w = msg.twist.linear, msg.twist.angular
+        gate.command((v.x, v.y, v.z, w.x, w.y, w.z), sampled, error, observed_at=now)
+
+    def manual_command(msg):
+        if not manual_force:
+            return
         now = time.monotonic()
         sampled, error = time_of(msg.header, now, .20)
         v, w = msg.twist.linear, msg.twist.angular
@@ -245,20 +304,31 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             error = "scan invalid or obstacle inside commissioning stop radius"
         gate.mark("scan", sampled, error, observed_at=now)
 
-    def enable(req, reply, pwm_limit=None):
-        nonlocal watchdog_verified, servos
+    def enable(req, reply, pwm_limit=None, force=False):
+        nonlocal watchdog_verified, servos, manual_force
         if req.data and not allow_drive:
             reply.success, reply.message = False, "connected in monitor mode"
             return reply
         if not req.data:
+            manual_force = False
+            gate.ignore_scan = False
             pair.halt()
         else:
-            try:
-                prepare_nav2_enable(gate, node.get_publishers_info_by_topic("/kenny/drive/cmd_vel"),
-                                    time.monotonic())
-            except RuntimeError as exc:
-                reply.success, reply.message = False, str(exc)
-                return reply
+            now = time.monotonic()
+            if force:
+                pair.halt()
+                gate.set_enabled(False, now)
+                manual_force = True
+                gate.ignore_scan = True
+                gate.command((0.,) * 6, now)
+            else:
+                manual_force = False
+                gate.ignore_scan = False
+                try:
+                    prepare_nav2_enable(gate, node.get_publishers_info_by_topic("/kenny/drive/cmd_vel"), now)
+                except RuntimeError as exc:
+                    reply.success, reply.message = False, str(exc)
+                    return reply
             if not watchdog_verified:
                 # Run the zero-only check only after an operator requests
                 # Arm. Never enable drive on this call: sensor callbacks
@@ -283,35 +353,42 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
         if ok and req.data:
             pair.drive_cap = configured_pwm_ceiling if pwm_limit is None else pwm_limit
             servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
+        elif req.data:
+            manual_force = False
+            gate.ignore_scan = False
         reply.success, reply.message = ok, ("enabled; idle until fresh command" if ok and req.data
                                             else "disabled" if ok else reason)
         return reply
 
     def manual_enable(req, reply):
-        # Empty request is always a stop. Otherwise accept only an arm request
-        # with one integer PWM ceiling; this does not set arbitrary ROS params.
+        # Empty request is always a stop. Otherwise accept pwm_limit and
+        # optional boolean force for supervised dead-man joystick override.
         if not req.parameters:
             result = enable(SetBool.Request(data=False), SetBool.Response())
         else:
-            if (len(req.parameters) != 1 or req.parameters[0].name != "pwm_limit"
-                    or req.parameters[0].value.type != ParameterType.PARAMETER_INTEGER):
-                reply.result.reason = "Expected one integer pwm_limit"
+            params = {p.name: p.value for p in req.parameters}
+            if (not set(params).issubset({"pwm_limit", "force"})
+                    or "pwm_limit" not in params
+                    or params["pwm_limit"].type != ParameterType.PARAMETER_INTEGER
+                    or ("force" in params and params["force"].type != ParameterType.PARAMETER_BOOL)):
+                reply.result.reason = "Expected integer pwm_limit and optional boolean force"
                 return reply
             try:
-                limit = valid_manual_pwm(req.parameters[0].value.integer_value, configured_pwm_ceiling)
+                limit = valid_manual_pwm(params["pwm_limit"].integer_value, configured_pwm_ceiling)
             except ValueError as exc:
                 reply.result.reason = str(exc)
                 return reply
+            force = params["force"].bool_value if "force" in params else False
             publishers = node.get_publishers_info_by_topic("/cmd_vel_smoothed")
             if len(publishers) != 1 or publishers[0].node_name != "kenny_web_debugger":
                 reply.result.reason = "Expected the debugger to be the only manual command publisher"
                 return reply
-            result = enable(SetBool.Request(data=True), SetBool.Response(), pwm_limit=limit)
+            result = enable(SetBool.Request(data=True), SetBool.Response(), pwm_limit=limit, force=force)
         reply.result.successful, reply.result.reason = result.success, result.message
         return reply
 
     def tick():
-        nonlocal previous, rpms, servos, last_tick, reported_fault
+        nonlocal previous, rpms, smooth_rpms, ramped_targets, servos, last_tick, reported_fault, manual_force
         now = time.monotonic()
         dt = now - last_tick
         last_tick = now
@@ -330,13 +407,17 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             if current.mode != "ACTIVE":
                 pair.halt()
                 return
-            targets = (current.left_rpm, current.left_rpm, current.right_rpm, current.right_rpm)
+            raw_targets = (current.left_rpm, current.left_rpm, current.right_rpm, current.right_rpm)
+            ramped_targets = ramp_targets(ramped_targets, raw_targets, dt)
+            targets = sync_wheel_targets(ramped_targets, smooth_rpms)
             duties = []
             last_pwm = (previous[0].pwm0, previous[0].pwm1, previous[1].pwm0, previous[1].pwm1)
             servo_fault = None
+            in_place_turn = current.left_rpm * current.right_rpm < 0
+            stall_limit = 6.0 if in_place_turn else 3.0
             for wheel, servo, target, rpm, applied in zip(PHYSICAL_WHEELS, servos, targets, rpms, last_pwm):
                 try:
-                    duties.append(servo.update(target, rpm, dt, now))
+                    duties.append(servo.update(target, rpm, dt, now, stall_seconds=stall_limit))
                 except RuntimeError as exc:
                     servo_fault = f"{wheel}: {exc} (target {target:.1f} RPM, measured {rpm:.1f} RPM, last PWM {applied})"
                     break
@@ -344,6 +425,8 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
                 # Disarm cleanly and keep /odom + bridge alive so the operator
                 # can re-arm without restarting all five containers.
                 pair.halt()
+                manual_force = False
+                gate.ignore_scan = False
                 gate.set_enabled(False, now)
                 servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
                 node.get_logger().warning(f"Drive disarmed on wheel fault: {servo_fault}")
@@ -354,6 +437,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             if pair.armed:
                 pair.halt()
             servos = [WheelServo(pwm_cap=pair.drive_cap) for _ in range(4)]
+            ramped_targets = (0.,) * 4
             states = tuple(poll(link) for link in pair.links)
             if any(s.armed or s.pwm0 or s.pwm1 for s in states):
                 raise RuntimeError("unexpected armed or moving state")
@@ -381,6 +465,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
                 scale = sign * 60000 / ((s.uptime-old.uptime)*1320)
                 speeds = [(s.c0-old.c0)*scale,(s.c1-old.c1)*scale]
                 rpms.extend(speeds[::-1] if swap else speeds)
+            smooth_rpms = [0.45 * r + 0.55 * s for r, s in zip(rpms, smooth_rpms)]
         previous = states
         gate.mark("odometry", sampled)
         p = integrator.update_from_ticks(*ticks, sampled)
@@ -424,6 +509,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
         board_pub.publish(diagnostics)
 
     node.create_subscription(TwistStamped, "/kenny/drive/cmd_vel", command, 1)
+    node.create_subscription(TwistStamped, "/cmd_vel_smoothed", manual_command, 1)
     node.create_subscription(LaserScan, "/scan", scan, qos_profile_sensor_data)
     node.create_service(SetBool, "/kenny/drive/enable", enable)
     node.create_service(SetParametersAtomically, "/kenny/drive/manual_enable", manual_enable)

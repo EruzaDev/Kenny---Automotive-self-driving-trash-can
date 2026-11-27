@@ -6,8 +6,8 @@ import time
 
 
 FRESH_SECONDS = {"command": 0.20, "scan": 0.35, "odometry": 0.35}
-MAX_LINEAR = 0.18  # m/s (~42 RPM on 8 cm wheels; below 0.30 m/s policy cap).
-MAX_ANGULAR = 1.50  # rad/s (lets in-place skid-steer turns use full 42 RPM).
+MAX_LINEAR = 0.755  # m/s (180 RPM max on 8 cm wheels).
+MAX_ANGULAR = 6.45  # rad/s (lets in-place turns use full 180 RPM).
 WHEEL_RADIUS = 0.04  # Provisional.
 TRACK_WIDTH = 0.235  # Provisional.
 
@@ -28,6 +28,7 @@ class DryRunGate:
         self.request = (0.0, 0.0)
         self.enabled = False
         self.fault = None
+        self.ignore_scan = False
 
     def mark(self, source, at, error=None, *, observed_at=None):
         if self.enabled:
@@ -35,7 +36,7 @@ class DryRunGate:
             if self.fault:
                 self.enabled = False
         self.inputs[source] = (at, error)
-        if self.enabled and error:
+        if self.enabled and error and not (source == "scan" and self.ignore_scan):
             self.enabled = False
             self.fault = f"{source}: {error}"
 
@@ -51,6 +52,8 @@ class DryRunGate:
 
     def missing(self, now, *, require_command=False):
         for name, limit in FRESH_SECONDS.items():
+            if name == "scan" and self.ignore_scan:
+                continue
             if name not in self.inputs:
                 return f"no {name} received"
             stamp, error = self.inputs[name]

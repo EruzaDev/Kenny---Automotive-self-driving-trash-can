@@ -3,204 +3,1037 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kenny · Mapping Debugger</title>
+<title>Kenny Ops · Arcade Debug Suite</title>
 <style>
-:root { color-scheme: dark; font-family: system-ui, sans-serif; background:#10151b; color:#e8edf2 }
-* { box-sizing:border-box }
-body { max-width:1300px; margin:auto; padding:18px }
-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:16px }
-h1 { font-size:1.5rem; margin:0 } h2 { font-size:1rem; margin:0 0 12px }
-small,.muted { color:#a5b4c2 } .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px }
-.card { background:#1b2530; border:1px solid #344455; border-radius:12px; padding:16px; min-width:0 }
-.badge { padding:6px 10px; border-radius:100px; background:#384452; font-weight:700 }
-.badge.ok { background:#145e47 } .badge.bad { background:#853e3e }
-.video { display:block; width:100%; aspect-ratio:4/3; object-fit:contain; background:#0b1116; border-radius:8px }
-.map { display:block; width:100%; max-height:460px; min-height:230px; object-fit:contain; image-rendering:pixelated; background:#2d333a; border-radius:8px }
-select { background:#293747; border:1px solid #52667a; color:#fff; border-radius:7px; padding:7px; font:inherit }
-canvas { width:100%; background:#0b1116; border-radius:8px }
-#scan { aspect-ratio:1.7 } #pad { touch-action:none; width:min(100%,280px); aspect-ratio:1; cursor:grab }
-button { border:0; padding:12px 18px; border-radius:9px; background:#346a9c; color:white; font:inherit; font-weight:700; cursor:pointer }
-button:disabled { opacity:.45; cursor:not-allowed } #stop { background:#b72f39; font-size:1.05rem }
-.row { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
-.split { display:flex; gap:18px; align-items:center; flex-wrap:wrap }
-.stats { line-height:1.9; flex:1; min-width:180px } .stats strong { color:#fff }
-#notice { color:#ffc993; min-height:1.5em }
-@media(max-width:750px) { .grid { grid-template-columns:1fr } }
+:root{
+  color-scheme:dark;
+  --bg:#0d131e;
+  --panel:#162438;
+  --panel-alt:#1b293d;
+  --well:#0b111c;
+  --line:#2c4263;
+  --text:#dde2f2;
+  --muted:#aebbd0;
+  --green:#00e297;
+  --blue:#aac7ff;
+  --azure:#3b8fff;
+  --violet:#a068ff;
+  --amber:#ffad42;
+  --red:#ff6478;
+  font:500 13px/1.45 'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text)}
+button,select,input{font:inherit;touch-action:manipulation}
+button,select{border:2px solid var(--line);border-radius:12px;background:#1d2f48;color:var(--text);padding:8px 14px}
+button{min-height:40px;font-weight:700;cursor:pointer;box-shadow:0 4px 0 #080d16;transition:transform .12s ease,box-shadow .12s ease,background .12s ease}
+button:hover:not(:disabled){background:#29466a;border-color:#5482bb}
+button:active:not(:disabled){transform:translateY(3px);box-shadow:0 1px 0 #080d16}
+button:disabled{opacity:.48;cursor:not-allowed;box-shadow:none}
+button:focus-visible,select:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid var(--azure);outline-offset:2px}
+select,input[type=number]{background:var(--well);border:2px solid var(--line);color:var(--text);border-radius:9px;padding:7px 10px}
+input[type=range]{accent-color:var(--azure);cursor:pointer}
+.mono{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace}
+
+header{
+  position:sticky;top:0;z-index:10;
+  background:var(--well);
+  border-bottom:2px solid var(--line);
+  box-shadow:0 4px 0 #080d16;
+  min-height:70px;
+  display:flex;align-items:center;gap:16px;
+  padding:10px max(20px,calc((100vw - 1440px)/2));
+}
+.brand{display:flex;align-items:center;gap:12px;margin-right:auto}
+.brand-icon{
+  width:42px;height:42px;border:2px solid var(--azure);background:#163455;
+  border-radius:13px;font-size:22px;display:grid;place-items:center;
+  box-shadow:0 3px 0 #080d16;
+}
+.brand h1{font:800 19px/1.05 'Nunito',system-ui,sans-serif;color:var(--blue);letter-spacing:.03em;margin:0}
+.brand .sub{font:800 10px/1.3 'Nunito',system-ui,sans-serif;letter-spacing:.09em;color:var(--muted);text-transform:uppercase}
+.connection{
+  padding:6px 12px;background:var(--panel);border:1px solid var(--line);
+  border-radius:999px;font:700 11px 'JetBrains Mono',ui-monospace,monospace;color:var(--muted);
+}
+.connection.good{color:var(--green);border-color:#007d59}
+.connection.bad{color:var(--red);border-color:#a9354c}
+.stop{
+  background:#c90f35;border:2px solid #ff6e86;border-radius:13px;
+  box-shadow:0 5px 0 #690005;color:#fff;
+  font:800 14px 'Nunito',system-ui,sans-serif;letter-spacing:.03em;
+  min-height:44px;padding:9px 18px;
+}
+.stop:hover:not(:disabled){background:#ec244a;border-color:#ff8da1}
+.stop:active:not(:disabled){box-shadow:0 1px 0 #690005}
+
+main{max-width:1440px;margin:auto;padding:18px 24px 36px}
+.banner{
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px;
+  background:var(--panel);border:2px solid var(--line);border-radius:14px;
+  box-shadow:0 4px 0 #080d16;padding:10px 16px;min-height:54px;
+}
+.banner.armed{border-color:#007d59;background:#102b28}
+.banner.warning{border-color:#976043;background:#2b221a}
+.banner.danger{border-color:#c14e5a;background:#321b24}
+.state-pill{
+  padding:4px 11px;border-radius:999px;font:800 11px 'JetBrains Mono',ui-monospace,monospace;
+  letter-spacing:.06em;text-transform:uppercase;background:#2b3a4f;color:var(--blue);
+  border:1px solid #405a79;
+}
+.state-pill.ok{background:#004f3b;border-color:#008b66;color:var(--green)}
+.state-pill.bad{background:#4a1924;border-color:#a9354c;color:#ff8e9e}
+#notice{color:#ffd29d;font-size:12px;flex:1;min-width:200px}
+.banner .mini-btn{min-height:34px;padding:5px 13px;font:700 11px 'JetBrains Mono',ui-monospace,monospace;text-transform:uppercase}
+
+nav{
+  display:flex;align-items:center;gap:6px;margin:14px 0 18px;padding:6px;
+  background:#080e19;border-radius:13px;border:1px solid #1e304a;overflow-x:auto;
+}
+.tab{
+  flex:none;font:800 13px 'Nunito',system-ui,sans-serif;
+  border:2px solid transparent;background:transparent;color:var(--muted);
+  border-radius:9px;box-shadow:none;min-height:36px;padding:6px 16px;
+}
+.tab.active{background:var(--azure);border-color:#5fa4ff;color:#061b36;box-shadow:0 3px 0 #1e5bb5}
+.tab:hover:not(:disabled):not(.active){background:#1d2f48;color:var(--text)}
+#navBrief{margin-left:auto;font:700 11px 'JetBrains Mono',ui-monospace,monospace;color:var(--muted);padding-right:8px;white-space:nowrap}
+
+.section-heading{display:flex;justify-content:space-between;align-items:center;gap:14px;margin:2px 0 14px}
+.section-heading h2{font:800 22px/1.15 'Nunito',system-ui,sans-serif;margin:0}
+.section-heading p{margin:4px 0 0;color:var(--muted);font-size:12px}
+.overview-label{
+  margin:20px 0 10px;color:#d6e3ff;
+  font:800 13px/1.3 'Nunito',system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase;
+}
+.card,.health{
+  background:var(--panel);border:2px solid var(--line);
+  border-radius:16px;box-shadow:0 5px 0 #080d16;min-width:0;
+}
+.card{padding:16px}
+.card-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.card-title h2{font:800 16px/1.2 'Nunito',system-ui,sans-serif;margin:0}
+.badge{
+  background:#1d2f48;border:1px solid #40638e;color:#c8dbf5;
+  border-radius:999px;padding:4px 10px;
+  font:800 10px 'Nunito',system-ui,sans-serif;letter-spacing:.07em;text-transform:uppercase;white-space:nowrap;
+}
+.badge.good{background:#004f3b;border-color:#008b66;color:var(--green)}
+.badge.bad{background:#4a1924;border-color:#a9354c;color:#ff8e9e}
+.muted{color:var(--muted);font-size:12px;line-height:1.45}
+
+.health-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+.health{
+  min-height:92px;padding:12px;display:flex;flex-direction:column;
+  justify-content:space-between;gap:6px;background:var(--panel-alt);
+}
+.health .icon{font-size:19px;line-height:1;color:var(--blue)}
+.health .label{font-weight:700;font-size:12px;color:var(--text)}
+.health strong{
+  align-self:flex-start;padding:3px 8px;background:var(--well);
+  border:1px solid #405a79;border-radius:999px;
+  font:700 10px 'JetBrains Mono',ui-monospace,monospace;text-transform:uppercase;
+}
+.health strong.good{border-color:#007d59;color:var(--green)}
+.health strong.bad{border-color:#a9354c;color:#ff7489}
+.health strong.neutral{color:var(--muted)}
+
+.summary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.summary-grid .card{display:flex;flex-direction:column;gap:8px}
+.big-metric{
+  font:700 17px/1.3 'JetBrains Mono',ui-monospace,monospace;
+  color:#e4eeff;overflow-wrap:anywhere;
+}
+.sub-metrics{display:flex;flex-wrap:wrap;gap:6px}
+.chip{
+  background:var(--well);border:1px solid #263b59;border-radius:8px;
+  padding:4px 8px;font:700 11px 'JetBrains Mono',ui-monospace,monospace;color:#c7d8ef;
+}
+.chip.ok{border-color:#007d59;color:var(--green)}
+.chip.warn{border-color:#976043;color:var(--amber)}
+.chip.bad{border-color:#a9354c;color:#ff7489}
+
+.workspace{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:14px;align-items:start}
+.toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:10px}
+.segmented{display:flex;background:#080e19;padding:3px;border-radius:10px;border:1px solid #24374f}
+.segmented button{border:0;box-shadow:none;min-height:32px;padding:5px 12px;font-size:12px;background:transparent;color:var(--muted);border-radius:7px}
+.segmented button.selected{background:var(--azure);color:#061b36;box-shadow:0 3px 0 #1e5bb5}
+canvas#scan{
+  display:block;width:100%;aspect-ratio:16/10;
+  background:#080e19;border:2px solid #253c59;border-radius:12px;
+  box-shadow:inset 0 2px 6px #0008;
+}
+.map-canvas{
+  display:block;width:100%;aspect-ratio:16/10;
+  background:#141c27;border:2px solid #253c59;border-radius:12px;
+  cursor:crosshair;box-shadow:inset 0 2px 6px #0008;
+}
+.sector-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:10px}
+.sector-box{
+  background:var(--well);border:1px solid #24374f;border-radius:10px;padding:7px 9px;
+  text-align:center;
+}
+.sector-box span{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.sector-box strong{font:700 12px 'JetBrains Mono',ui-monospace,monospace;color:var(--text)}
+.sector-box strong.warn{color:var(--amber)}
+.sector-box strong.bad{color:var(--red)}
+
+.vision-frame{
+  position:relative;aspect-ratio:4/3;overflow:hidden;
+  background:#080e19;border:2px solid #253c59;border-radius:12px;
+  box-shadow:inset 0 2px 6px #0008;
+}
+.vision-frame img{width:100%;height:100%;display:block;object-fit:contain}
+.vision-frame .empty{
+  position:absolute;inset:0;display:grid;place-items:center;
+  color:var(--muted);font-size:12px;pointer-events:none;
+}
+.vision-card details{margin-top:10px}
+.vision-card summary{cursor:pointer;font-weight:700;font-size:12px;color:#d6e3ff;padding:4px 0 8px}
+
+.drive-grid{display:grid;grid-template-columns:auto minmax(0,1fr);gap:20px;align-items:center}
+canvas#pad{
+  touch-action:none;width:240px;height:240px;cursor:grab;
+  background:#080e19;border:2px solid #253c59;border-radius:16px;
+  box-shadow:inset 0 2px 8px #0009;
+}
+canvas#pad:active{cursor:grabbing}
+.drive-controls{display:flex;flex-direction:column;gap:12px}
+.btn-primary{background:var(--azure);border-color:#62a4ff;color:#061b36;box-shadow:0 4px 0 #1e5bb5}
+.btn-primary:hover:not(:disabled){background:#5da3ff;border-color:#88bcff}
+.btn-primary:disabled{background:#245184;color:#bbd9ff}
+.control-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.control-row label{font-size:12px;font-weight:700;color:#c9d6e8}
+.interlocks{display:flex;flex-wrap:wrap;gap:8px}
+
+.diagnostic{margin-bottom:14px}
+.diagnostic>summary{font:800 15px 'Nunito',system-ui,sans-serif;cursor:pointer;list-style:none}
+.diagnostic>summary::-webkit-details-marker{display:none}
+.diagnostic>summary::before{content:'▸ ';color:var(--blue)}
+.diagnostic[open]>summary::before{content:'▾ '}
+.diagnostic[open]>summary{color:var(--blue);margin-bottom:14px}
+table{border-collapse:collapse;width:100%;font:500 12px 'JetBrains Mono',ui-monospace,monospace}
+th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #24374f}
+th{color:var(--muted);text-transform:uppercase;font-size:10px;letter-spacing:.05em}
+tr:last-child td{border-bottom:0}
+pre{
+  font:11px/1.45 'JetBrains Mono',ui-monospace,monospace;
+  background:var(--well);border:1px solid #253c59;border-radius:10px;
+  padding:12px;max-height:360px;overflow:auto;color:#bbd4f3;margin:0;
+}
+.gauge-bar{
+  position:relative;height:14px;background:var(--well);border:1px solid #2c4263;
+  border-radius:999px;overflow:hidden;margin-top:4px;
+}
+.gauge-mid{position:absolute;left:50%;top:0;bottom:0;width:2px;background:#405a79}
+.gauge-fill{position:absolute;top:2px;bottom:2px;border-radius:999px;background:var(--green)}
+
+footer{
+  padding:22px 2px 4px;font:700 10px 'JetBrains Mono',ui-monospace,monospace;
+  text-transform:uppercase;letter-spacing:.05em;color:var(--muted);
+}
+
+@media(max-width:1150px){
+  .health-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .summary-grid{grid-template-columns:1fr 1fr}
+  .workspace{grid-template-columns:1fr}
+}
+@media(max-width:720px){
+  main{padding:14px 12px 40px}
+  header{padding:9px 12px;gap:10px}
+  .connection{display:none}
+  .health-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .summary-grid{grid-template-columns:1fr}
+  .drive-grid{grid-template-columns:1fr;justify-items:center}
+  .sector-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 </style>
 </head>
 <body>
-<header><div><h1>Kenny · Mapping Debugger</h1><small>Local-only · manual control · release to stop</small></div>
-<div class="row"><span id="badge" class="badge bad">DISARMED</span><button id="stop">STOP / DISARM</button></div></header>
-<div class="grid">
-  <section class="card"><div class="row"><h2 style="margin:0">Saved map</h2><select id="mapSelect" aria-label="Choose saved map"></select></div>
-    <p class="muted" id="mapLabel">Loading saved maps…</p>
-    <img id="savedMap" class="map" alt="Previously saved occupancy map">
-    <small>White = known free · black = occupied · gray = unknown. Previous session only; not a live map or navigation target.</small>
-  </section>
-  <section class="card"><h2>Joystick</h2><div class="split">
-    <canvas id="pad" width="280" height="280" aria-label="Drag joystick; forward and turn only"></canvas>
-    <div class="stats">
-      <div class="row"><button id="arm" disabled>Arm</button><button id="disarm">Disarm</button></div>
-      <label for="rpm">Wheel RPM limit</label>
-      <input id="rpm" type="number" min="1" max="42" step="1" value="25" inputmode="numeric" required>
-      <small>1–42 RPM. Set before arming; this limits the requested speed, not measured wheel RPM.</small>
-      <div class="row">
-        <label for="pwm">PWM ceiling</label>
-        <input id="pwm" type="range" min="75" max="190" step="1" value="190">
-        <output id="pwmValue" for="pwm">190</output>
+<header>
+  <div class="brand">
+    <span class="brand-icon" aria-hidden="true">🤖</span>
+    <div>
+      <h1>KENNY OPS</h1>
+      <div class="sub">ARCADE DEBUG SUITE · LOCAL</div>
+    </div>
+  </div>
+  <span id="connection" class="connection">Connecting…</span>
+  <button id="stop" class="stop">EMERGENCY STOP</button>
+</header>
+
+<main>
+  <div id="banner" class="banner" role="status">
+    <span id="badge" class="state-pill bad">DISARMED</span>
+    <span id="notice">Waiting for LiDAR, odometry and guarded drive bridge…</span>
+    <button id="disarm" class="mini-btn">Disarm</button>
+  </div>
+
+  <nav aria-label="Dashboard sections">
+    <button class="tab active" data-page="overview">Overview</button>
+    <button class="tab" data-page="diagnostics">Diagnostics &amp; Telemetry</button>
+    <span id="navBrief">Bridge: — · Nearest: —</span>
+  </nav>
+
+  <section id="overview">
+    <div class="section-heading">
+      <div>
+        <h2>Overview</h2>
+        <p>Live sensors, wheel odometry, provisional IMU, candidate EKF fusion, and guarded manual drive.</p>
       </div>
-      <small>Set before arming. Lower values may prevent the wheels from starting.</small>
-      <p id="notice">Waiting for LiDAR, odometry and guarded drive bridge.</p>
-      <div>Bridge: <strong id="bridge">—</strong></div>
-      <div>LiDAR: <strong id="laserHealth">—</strong></div>
-      <div>Odometry: <strong id="odomHealth">—</strong></div>
-      <small>Hold the stick to move (forward, reverse, left, right). Software STOP is not a physical E-stop.</small>
-    </div></div></section>
-  <section class="card"><h2>LiDAR · top-down</h2><canvas id="scan" width="640" height="380"></canvas><div id="range" class="muted">Waiting for scan…</div></section>
-  <section class="card"><h2>RGB camera</h2><img id="rgb" class="video" alt="RGB camera unavailable"><div id="rgbHealth" class="muted">Waiting for RGB…</div></section>
-  <section class="card"><h2>Depth · 0–4 m color scale</h2><img id="depth" class="video" alt="Depth camera unavailable"><div id="depthHealth" class="muted">Waiting for depth…</div></section>
-  <section class="card"><h2>Motor controller & odometry</h2><div id="motors" class="stats muted">Waiting for wheel telemetry…</div></section>
-  <section class="card"><h2>IMU · provisional</h2>
-    <div id="imu" class="stats muted">Waiting for IMU…</div>
-    <small>Gyro X/Y/Z in degrees per second. With Kenny level, counterclockwise viewed from above should produce one Z sign; clockwise should produce the opposite. Sensor axes and chip ID are not verified; this feed is not fused into navigation.</small>
+      <span class="badge">Local loopback · 127.0.0.1</span>
+    </div>
+
+    <div class="overview-label">Sensor status</div>
+    <div class="health-grid">
+      <div class="health"><span class="icon">▣</span><span class="label">RGB camera</span><strong id="rgbHealth" class="neutral">Waiting</strong></div>
+      <div class="health"><span class="icon">◈</span><span class="label">Depth</span><strong id="depthHealth" class="neutral">Waiting</strong></div>
+      <div class="health"><span class="icon">◎</span><span class="label">LiDAR</span><strong id="laserHealth" class="neutral">Waiting</strong></div>
+      <div class="health"><span class="icon">▤</span><span class="label">Motor bridge</span><strong id="odomHealth" class="neutral">Waiting</strong></div>
+      <div class="health"><span class="icon">◉</span><span class="label">IMU · provisional</span><strong id="imuHealth" class="neutral">Waiting</strong></div>
+      <div class="health"><span class="icon">⌗</span><span class="label">Wheel + IMU EKF</span><strong id="fusedHealth" class="neutral">Waiting</strong></div>
+    </div>
+
+    <div class="overview-label">Odometry &amp; IMU telemetry</div>
+    <div class="summary-grid">
+      <section class="card">
+        <div class="card-title"><h2>Motor controller &amp; odometry</h2><span id="boardsBadge" class="badge">Waiting</span></div>
+        <div id="odomMetric" class="big-metric">Waiting for wheel telemetry…</div>
+        <div id="wheelChips" class="sub-metrics"></div>
+        <div id="boardSummary" class="muted">Close other serial owners and start the guarded drive bridge.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h2>IMU · provisional</h2><span id="imuFrameBadge" class="badge">Unverified</span></div>
+        <div id="imuMetric" class="big-metric">Waiting for IMU…</div>
+        <div class="gauge-bar" title="Live Z yaw rate (-90 to +90 deg/s)">
+          <div class="gauge-mid"></div>
+          <div id="imuYawFill" class="gauge-fill" style="left:50%;width:0"></div>
+        </div>
+        <div id="imuDetails" class="muted">Gyro X/Y/Z (°/s) and acceleration (m/s²). Counterclockwise viewed from above = positive Z.</div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><h2>Wheel + IMU · candidate</h2><span id="fusedBadge" class="badge">Read-only</span></div>
+        <div id="fusedMetric" class="big-metric">Waiting for fused odometry…</div>
+        <div id="fusedChips" class="sub-metrics"></div>
+        <div class="muted">Read-only comparison. Does not replace /odom or publish navigation TF.</div>
+      </section>
+    </div>
+
+    <div class="overview-label">Environment &amp; live vision</div>
+    <div class="workspace">
+      <section class="card">
+        <div class="card-title">
+          <div>
+            <h2 id="envTitle">LiDAR · top-down</h2>
+            <span id="envSubtitle" class="muted">Waiting for scan…</span>
+          </div>
+          <div class="segmented" role="tablist">
+            <button id="showScan" class="selected" type="button">LiDAR scan</button>
+            <button id="showLiveMap" type="button">Live map</button>
+            <button id="showMap" type="button">Saved map</button>
+          </div>
+        </div>
+
+        <div id="scanView">
+          <canvas id="scan" width="680" height="425"></canvas>
+          <div class="sector-strip">
+            <div class="sector-box"><span>Front</span><strong id="secFront">—</strong></div>
+            <div class="sector-box"><span>Left</span><strong id="secLeft">—</strong></div>
+            <div class="sector-box"><span>Right</span><strong id="secRight">—</strong></div>
+            <div class="sector-box"><span>Rear</span><strong id="secRear">—</strong></div>
+          </div>
+        </div>
+
+        <div id="mapView" hidden>
+          <div class="toolbar">
+            <select id="mapSelect" aria-label="Choose saved map"></select>
+            <button id="sendGoalBtn" class="btn-primary" type="button" disabled style="min-height:34px;padding:5px 12px;font-size:12px">Go to Goal</button>
+            <button id="clearGoalBtn" type="button" style="min-height:34px;padding:5px 12px;font-size:12px">Clear Pin</button>
+            <span id="goalReadout" class="chip">Click map to drop goal pin</span>
+          </div>
+          <canvas id="mapCanvas" class="map-canvas" width="680" height="425" aria-label="Interactive map. Click to set goal pinpoint."></canvas>
+          <div id="mapLabel" class="muted" style="margin-top:8px">Click anywhere on the map to pinpoint a goal · green = Kenny · red pin = goal.</div>
+        </div>
+      </section>
+
+      <section class="card vision-card">
+        <div class="card-title"><h2>Live vision</h2><span class="badge">RGB + depth</span></div>
+        <div class="vision-frame">
+          <img id="rgb" alt="RGB camera" hidden>
+          <div id="rgbEmpty" class="empty">Waiting for RGB frames…</div>
+        </div>
+        <div id="rgbCaption" class="muted" style="margin-top:6px">Waiting for RGB…</div>
+        <details id="depthPanel" open>
+          <summary>Depth view · 0–4 m turbo scale <span id="depthBrief" class="muted" style="float:right">Waiting</span></summary>
+          <div class="vision-frame">
+            <img id="depth" alt="Depth camera" hidden>
+            <div id="depthEmpty" class="empty">Waiting for depth frames…</div>
+          </div>
+        </details>
+      </section>
+    </div>
+
+    <div class="overview-label">Drive engine &amp; guarded joystick</div>
+    <section class="card">
+      <div class="card-title">
+        <h2>Manual joystick · dead-man control</h2>
+        <span id="bridgeBadge" class="badge">Bridge: Offline</span>
+      </div>
+      <div class="drive-grid">
+        <canvas id="pad" width="240" height="240" aria-label="Drag joystick; release to stop"></canvas>
+        <div class="drive-controls">
+          <div class="control-row">
+            <button id="arm" class="btn-primary" disabled>Force Arm</button>
+            <button id="turn360Btn" type="button" disabled>360° Turn (MPU)</button>
+            <button id="disarm2" type="button">Disarm</button>
+            <span class="muted">Spacebar = instant EMERGENCY STOP</span>
+          </div>
+          <div class="control-row">
+            <label for="rpm">Wheel RPM limit (1–180)</label>
+            <input id="rpm" type="number" min="1" max="180" step="1" value="60" inputmode="numeric" required style="width:86px">
+            <label for="pwm">PWM ceiling (max 190 · ESP32 limit)</label>
+            <input id="pwm" type="range" min="75" max="190" step="1" value="190">
+            <output id="pwmValue" class="chip" for="pwm">190</output>
+          </div>
+          <div class="interlocks">
+            <span id="intBridge" class="chip">Bridge: —</span>
+            <span id="intLidar" class="chip">LiDAR: —</span>
+            <span id="intOdom" class="chip">Odom: —</span>
+            <span id="intBoards" class="chip">Boards: —</span>
+          </div>
+          <div class="muted">Hold the stick to drive (forward, reverse, left, right). Releasing zeroes velocity without disarming. Software STOP is not a physical E-stop.</div>
+        </div>
+      </div>
+    </section>
   </section>
-  <section class="card"><h2>Wheel + IMU odometry · candidate</h2>
-    <div id="fused" class="stats muted">Waiting for fused odometry…</div>
-    <small>Read-only comparison. This does not replace /odom, publish navigation TF, or allow autonomous motion. If either source is stale, do not trust the pose.</small>
+
+  <section id="diagnostics" hidden>
+    <div class="section-heading">
+      <div>
+        <h2>Diagnostics &amp; Telemetry</h2>
+        <p>Detailed wheel encoder counters, board status, IMU vector breakdown, and live pose comparison.</p>
+      </div>
+      <button id="downloadSnapshot" type="button">Download snapshot JSON</button>
+    </div>
+
+    <details class="card diagnostic" open>
+      <summary>Motor controllers, wheels &amp; encoders</summary>
+      <div id="diagWheels" style="margin-bottom:14px"></div>
+      <div id="diagBoards"></div>
+    </details>
+
+    <details class="card diagnostic" open>
+      <summary>Odometry &amp; IMU comparison</summary>
+      <div id="diagPose" style="margin-bottom:14px"></div>
+      <div id="diagImu"></div>
+    </details>
+
+    <details class="card diagnostic" open>
+      <summary>LiDAR sector clearances</summary>
+      <div id="diagSectors"></div>
+    </details>
+
+    <details class="card diagnostic">
+      <summary>Raw /api/state JSON</summary>
+      <pre id="rawJson">Waiting for state…</pre>
+    </details>
   </section>
-</div>
+
+  <footer>Kenny Ops · local loopback only · live telemetry · software stop is not a physical e-stop</footer>
+</main>
+
 <script>
 const $ = id => document.getElementById(id);
-const pad=$('pad'), pen=pad.getContext('2d'), scan=$('scan'), plot=scan.getContext('2d');
-let token='', armed=false, held=false, stick={x:0,y:0}, sending=false, arming=false, controlChange=0;
-async function post(path, body={}) {
-  if(!token) throw Error('Not connected');
-  const response=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Kenny-Token':token},body:JSON.stringify(body),cache:'no-store'});
-  if(!response.ok) { const data=await response.json(); throw Error(data.error||'Request failed'); }
+const esc = v => String(v ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pad = $('pad'), pen = pad.getContext('2d'), scan = $('scan'), plot = scan.getContext('2d');
+const mapCanvas = $('mapCanvas'), mapCtx = mapCanvas.getContext('2d');
+let token = '', armed = false, held = false, stick = {x:0, y:0}, sending = false, arming = false, controlChange = 0;
+let page = 'overview', envMode = 'scan', latestData = null;
+let savedMapsMeta = {}, mapImg = new Image(), mapMeta = null, pendingPin = null, mapDrawRect = null;
+
+function setPage(next) {
+  page = next;
+  $('overview').hidden = next !== 'overview';
+  $('diagnostics').hidden = next !== 'diagnostics';
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.page === next));
+  if (next === 'diagnostics' && latestData) renderDiagnostics(latestData);
 }
-function notice(text) { $('notice').textContent=text; }
+document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => setPage(t.dataset.page)));
+
+function setEnv(mode) {
+  envMode = mode;
+  $('scanView').hidden = mode !== 'scan';
+  $('mapView').hidden = mode === 'scan';
+  $('mapSelect').hidden = mode !== 'map';
+  $('showScan').classList.toggle('selected', mode === 'scan');
+  $('showLiveMap').classList.toggle('selected', mode === 'live');
+  $('showMap').classList.toggle('selected', mode === 'map');
+  $('envTitle').textContent = mode === 'scan' ? 'LiDAR · top-down' : mode === 'live' ? 'Live SLAM map · click to pinpoint goal' : 'Saved map · click to pinpoint goal';
+  if (mode === 'scan' && latestData?.streams?.lidar) renderScan(latestData.streams.lidar);
+  if (mode === 'live') { loadLiveMap(); }
+  if (mode === 'map') { showMap(); }
+}
+$('showScan').addEventListener('click', () => setEnv('scan'));
+$('showLiveMap').addEventListener('click', () => setEnv('live'));
+$('showMap').addEventListener('click', () => setEnv('map'));
+
+async function post(path, body = {}) {
+  if (!token) throw Error('Not connected');
+  const res = await fetch('/api/' + path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Kenny-Token': token},
+    body: JSON.stringify(body),
+    cache: 'no-store'
+  });
+  if (!res.ok) { const d = await res.json(); throw Error(d.error || 'Request failed'); }
+}
+function notice(text) { $('notice').textContent = text; }
+
 function stop() {
   controlChange++;
-  held=false; stick={x:0,y:0}; drawPad();
-  if(token) post('stop').catch(e=>notice(e.message));
-  armed=false; $('badge').textContent='DISARMED'; $('badge').className='badge bad';
+  held = false; stick = {x:0, y:0}; drawPad();
+  if (token) post('stop').catch(e => notice(e.message));
+  armed = false;
+  $('badge').textContent = 'DISARMED';
+  $('badge').className = 'state-pill bad';
+  $('banner').className = 'banner';
 }
+
 function drawPad() {
-  pen.clearRect(0,0,280,280); pen.strokeStyle='#667e90'; pen.lineWidth=3;
-  pen.beginPath(); pen.arc(140,140,110,0,Math.PI*2); pen.stroke();
-  pen.beginPath(); pen.moveTo(140,20);pen.lineTo(140,260);pen.moveTo(20,140);pen.lineTo(260,140);pen.stroke();
-  pen.beginPath(); pen.arc(140+stick.x*106,140+stick.y*106,24,0,Math.PI*2);
-  pen.fillStyle=held?'#66dcb4':'#6292ae';pen.fill();
+  const w = pad.width, h = pad.height, cx = w / 2, cy = h / 2, r = w * 0.39;
+  pen.clearRect(0, 0, w, h);
+  pen.strokeStyle = '#253c59'; pen.lineWidth = 2;
+  pen.beginPath(); pen.arc(cx, cy, r, 0, Math.PI * 2); pen.stroke();
+  pen.beginPath(); pen.arc(cx, cy, r * 0.5, 0, Math.PI * 2); pen.stroke();
+  pen.beginPath(); pen.moveTo(cx, cy - r - 8); pen.lineTo(cx, cy + r + 8); pen.moveTo(cx - r - 8, cy); pen.lineTo(cx + r + 8, cy); pen.stroke();
+  const tx = cx + stick.x * (r - 4), ty = cy + stick.y * (r - 4);
+  pen.beginPath(); pen.arc(tx, ty, 22, 0, Math.PI * 2);
+  pen.fillStyle = held ? '#00e297' : armed ? '#3b8fff' : '#3a516c';
+  pen.fill();
+  pen.lineWidth = 2; pen.strokeStyle = held ? '#9effdc' : '#8ebfff'; pen.stroke();
 }
+
 function move(event) {
-  if(!held) return;
-  const rect=pad.getBoundingClientRect(), x=((event.clientX-rect.left)/rect.width-.5)*2, y=((event.clientY-rect.top)/rect.height-.5)*2;
-  const size=Math.max(1,Math.hypot(x,y)); stick={x:x/size,y:y/size}; drawPad();
+  if (!held) return;
+  const rect = pad.getBoundingClientRect();
+  const x = ((event.clientX - rect.left) / rect.width - .5) * 2;
+  const y = ((event.clientY - rect.top) / rect.height - .5) * 2;
+  const size = Math.max(1, Math.hypot(x, y));
+  stick = {x: x / size, y: y / size};
+  drawPad();
 }
-function releaseStick() { held=false; stick={x:0,y:0}; drawPad(); if(armed) post('drive',{x:0,y:0}).catch(()=>{}); }
-pad.addEventListener('pointerdown',e=>{if(!armed)return;held=true;pad.setPointerCapture(e.pointerId);move(e)});
-pad.addEventListener('pointermove',move);
-for(const type of ['pointerup','pointercancel','lostpointercapture']) pad.addEventListener(type,releaseStick);
-window.addEventListener('blur',stop);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stop()});
-$('stop').addEventListener('click',stop);
-$('disarm').addEventListener('click',stop);
-function showPWM() { $('pwmValue').value=$('pwm').value; }
-$('pwm').addEventListener('input',showPWM);
-$('arm').addEventListener('click',async()=>{
-  const input=$('rpm'), pwm=$('pwm');
-  if(arming||armed||!input.reportValidity())return;
-  const change=++controlChange;
-  arming=true;input.disabled=true;pwm.disabled=true;$('arm').disabled=true;
-  try {
-    await post('arm',{wheel_rpm:input.valueAsNumber,pwm_limit:pwm.valueAsNumber});
-    if(change===controlChange){armed=true;notice(`Armed · ${input.value} RPM limit. Hold joystick to move.`)}
-  } catch(e){if(change===controlChange)notice(e.message)}
-  finally{arming=false;input.disabled=armed;pwm.disabled=armed}
-});
-setInterval(async()=>{
-  if(!armed||sending)return;
-  sending=true;
-  try { await post('drive',held?stick:{x:0,y:0}); }catch(e){notice(e.message);stop()}finally{sending=false}
-},75);
-function health(s,key,limit,id) {
-  const age=s[key]?.age; $(id).textContent=age===undefined?'No feed':age<limit?`Live (${age.toFixed(1)}s)`:`STALE (${age.toFixed(1)}s)`;
+function releaseStick() {
+  held = false; stick = {x:0, y:0}; drawPad();
+  if (armed) post('drive', {x:0, y:0}).catch(() => {});
 }
-function renderScan(data) {
-  plot.clearRect(0,0,640,380);const cx=320,cy=190,scale=150/Math.max(2,Math.min(8,data.range_max));
-  plot.strokeStyle='#2c4252';
-  for(let r=1;r<=8;r+=2){plot.beginPath();plot.arc(cx,cy,r*scale,0,Math.PI*2);plot.stroke()}
-  plot.fillStyle='#48cbb9';
-  const stride=Math.max(1,Math.ceil(data.ranges.length/720));
-  for(let i=0;i<data.ranges.length;i+=stride) {
-    const d=data.ranges[i];if(d===null)continue;
-    const angle=data.angle_min+i*data.angle_increment;
-    const x=cx-Math.sin(angle)*d*scale,y=cy-Math.cos(angle)*d*scale;
-    plot.fillRect(x,y,2,2);
+pad.addEventListener('pointerdown', e => { if (!armed) return; held = true; pad.setPointerCapture(e.pointerId); move(e); });
+pad.addEventListener('pointermove', move);
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(type, releaseStick);
+window.addEventListener('blur', stop);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && !['INPUT', 'TEXTAREA', 'BUTTON', 'SELECT', 'A'].includes(e.target.tagName)) {
+    e.preventDefault(); stop();
   }
-  plot.fillStyle='#fff';plot.beginPath();plot.arc(cx,cy,5,0,Math.PI*2);plot.fill();
-  $('range').textContent=`${data.ranges.length} rays · nearest ${data.nearest===null?'—':data.nearest.toFixed(2)+' m'} · robot at center`;
-}
-async function refresh() {
-  const change=controlChange;
+});
+$('stop').addEventListener('click', stop);
+$('disarm').addEventListener('click', stop);
+$('disarm2').addEventListener('click', stop);
+$('turn360Btn').addEventListener('click', async () => {
   try {
-    const response=await fetch('/api/state',{cache:'no-store'}), data=await response.json();
-    token=data.token;const s=data.streams;
-    if(change===controlChange&&!arming)armed=data.armed;
-    $('rpm').disabled=arming||data.arm_pending||armed;
-    $('pwm').disabled=$('rpm').disabled;
-    if(armed&&!arming&&data.armed){$('rpm').value=data.wheel_rpm;$('pwm').value=data.pwm_limit;showPWM()}
-    $('badge').textContent=armed?'ARMED':'DISARMED';
-    $('badge').className='badge '+(armed?'ok':'bad');
-    if(!armed && held){held=false;stick={x:0,y:0};drawPad()}
-    const boardsReady=s.boards&&s.boards.age<.35&&
-      Object.keys(s.boards).filter(name=>name!=='age').length===2&&
-      Object.entries(s.boards).filter(([name])=>name!=='age').every(([,b])=>
-        ['armed','pwm0','pwm1'].every(key=>Number(b[key])===0));
-    $('arm').disabled=armed||arming||data.arm_pending||!boardsReady||!data.bridge_ready||!data.joystick_available||!s.lidar||s.lidar.age>.35||!s.odom||s.odom.age>.35;
-    $('bridge').textContent=data.bridge_ready?'Ready':'Offline';
-    health(s,'lidar',.35,'laserHealth');health(s,'odom',.35,'odomHealth');
-    health(s,'rgb',1,'rgbHealth');health(s,'depth',1,'depthHealth');
-    if(s.lidar)renderScan(s.lidar);
-    $('fused').textContent=s.fused&&s.fused.age<.5&&s.odom&&s.odom.age<.5&&s.imu&&s.imu.age<.5
-      ? `Live (${s.fused.age.toFixed(1)}s) · x ${s.fused.x.toFixed(2)} m · y ${s.fused.y.toFixed(2)} m · heading ${s.fused.yaw.toFixed(1)}° · wheel heading ${s.odom.yaw.toFixed(1)}°`
-      : 'Unavailable or stale: wheel odometry, IMU and fusion must all be live';
-    $('imu').textContent=s.imu&&s.imu.age<1
-      ? `Live (${s.imu.age.toFixed(1)}s) · gyro X ${s.imu.gyro_dps[0].toFixed(1)} · Y ${s.imu.gyro_dps[1].toFixed(1)} · Z ${s.imu.gyro_dps[2].toFixed(1)} °/s · acceleration ${s.imu.accel_mps2.join(', ')} m/s²`
-      : 'IMU feed unavailable or stale';
-    const boards=s.boards&&s.boards.age<1?Object.entries(s.boards).filter(([name])=>name!=='age')
-      .map(([name,b])=>`${name}: ${b.state}, PWM ${b.pwm0}/${b.pwm1}, encoder errors ${b.errors0}/${b.errors1}`).join('  ·  '):'';
-    $('motors').textContent=s.wheels&&s.wheels.age<1
-      ? s.wheels.names.map((name,i)=>`${name}: ${(s.wheels.rpm[i]??0).toFixed(1)} RPM`).join('  ·  ')+
-        (s.odom?`  |  x ${s.odom.x} m · y ${s.odom.y} m · yaw ${s.odom.yaw}°`:'')+
-        (boards?`  |  ${boards}`:'')
-      : 'Wheel telemetry unavailable. Close other serial owners and start the guarded drive bridge.';
-    if(data.error&&!armed)notice(data.error);
-  } catch(e) { stop();$('badge').textContent='DISCONNECTED';$('badge').className='badge bad';$('arm').disabled=true;notice(e.message) }
+    await post('turn360', {direction: 1, seconds: 60});
+    notice('Starting 360° MPU-validated turn…');
+  } catch (e) { notice(e.message); }
+});
+
+function showPWM() { $('pwmValue').textContent = $('pwm').value; }
+$('pwm').addEventListener('input', showPWM);
+
+$('arm').addEventListener('click', async () => {
+  const input = $('rpm'), pwm = $('pwm');
+  if (arming || armed || !input.reportValidity()) return;
+  const change = ++controlChange;
+  arming = true; input.disabled = true; pwm.disabled = true; $('arm').disabled = true;
+  try {
+    await post('arm', {wheel_rpm: input.valueAsNumber, pwm_limit: pwm.valueAsNumber, force: true});
+    if (change === controlChange) { armed = true; drawPad(); notice(`FORCE ARMED · ${input.value} RPM / ${pwm.value} PWM (LiDAR obstacle stop bypassed). Hold joystick to move.`); }
+  } catch (e) {
+    if (change === controlChange) notice(e.message);
+  } finally {
+    arming = false; input.disabled = armed; pwm.disabled = armed;
+  }
+});
+
+setInterval(async () => {
+  if (!armed || sending) return;
+  sending = true;
+  try { await post('drive', held ? stick : {x:0, y:0}); }
+  catch (e) { notice(e.message); stop(); }
+  finally { sending = false; }
+}, 75);
+
+function setHealth(id, stream, limit) {
+  const el = $(id);
+  if (!stream) { el.textContent = 'Offline'; el.className = 'bad'; return false; }
+  const ok = stream.age < limit;
+  el.textContent = ok ? `Live (${stream.age.toFixed(1)}s)` : `Stale (${stream.age.toFixed(1)}s)`;
+  el.className = ok ? 'good' : 'bad';
+  return ok;
 }
-function images(){
-  const stamp=Date.now();for(const key of ['rgb','depth'])$(''+key).src=`/api/${key}.jpg?t=${stamp}`;
+
+function computeSectors(lidar) {
+  const sectors = {front: [], left: [], right: [], rear: []};
+  if (!lidar?.ranges) return sectors;
+  for (let i = 0; i < lidar.ranges.length; i++) {
+    const d = lidar.ranges[i];
+    if (d === null) continue;
+    let deg = (lidar.angle_min + i * lidar.angle_increment) * 180 / Math.PI;
+    while (deg > 180) deg -= 360;
+    while (deg < -180) deg += 360;
+    if (Math.abs(deg) <= 45) sectors.front.push(d);
+    else if (deg > 45 && deg <= 135) sectors.left.push(d);
+    else if (deg < -45 && deg >= -135) sectors.right.push(d);
+    else sectors.rear.push(d);
+  }
+  return sectors;
 }
+
+function formatSector(el, arr) {
+  if (!arr.length) { el.textContent = '—'; el.className = ''; return; }
+  const m = Math.min(...arr);
+  el.textContent = m.toFixed(2) + ' m';
+  el.className = m < 0.35 ? 'bad' : m < 0.6 ? 'warn' : '';
+}
+
+function renderScan(data) {
+  const w = scan.width, h = scan.height, cx = w / 2, cy = h / 2;
+  const maxR = Math.max(2, Math.min(8, data.range_max || 8));
+  const scale = (Math.min(w, h) * 0.45) / maxR;
+  plot.clearRect(0, 0, w, h);
+
+  // Range rings
+  plot.strokeStyle = '#1f334b'; plot.lineWidth = 1.5;
+  for (let r = 1; r <= maxR; r += (maxR > 4 ? 2 : 1)) {
+    plot.beginPath(); plot.arc(cx, cy, r * scale, 0, Math.PI * 2); plot.stroke();
+    plot.fillStyle = '#5d7694'; plot.font = '600 10px monospace';
+    plot.fillText(r + 'm', cx + 4, cy - r * scale + 11);
+  }
+  // Crosshairs
+  plot.strokeStyle = '#18283c';
+  plot.beginPath(); plot.moveTo(cx, 10); plot.lineTo(cx, h - 10); plot.moveTo(10, cy); plot.lineTo(w - 10, cy); plot.stroke();
+
+  // 0.35 m commissioning stop radius
+  plot.save();
+  plot.setLineDash([4, 4]);
+  plot.strokeStyle = '#ff647888'; plot.lineWidth = 1.5;
+  plot.beginPath(); plot.arc(cx, cy, 0.35 * scale, 0, Math.PI * 2); plot.stroke();
+  plot.restore();
+
+  // Scan points (REP-103: +x forward = up, +y left = left)
+  const stride = Math.max(1, Math.ceil(data.ranges.length / 720));
+  for (let i = 0; i < data.ranges.length; i += stride) {
+    const d = data.ranges[i]; if (d === null) continue;
+    const angle = data.angle_min + i * data.angle_increment;
+    const x = cx - Math.sin(angle) * d * scale;
+    const y = cy - Math.cos(angle) * d * scale;
+    plot.fillStyle = d < 0.35 ? '#ff6478' : d < 0.6 ? '#ffad42' : '#00e297';
+    plot.fillRect(x - 1.5, y - 1.5, 3, 3);
+  }
+
+  // Robot heading chevron at center
+  plot.fillStyle = '#3b8fff';
+  plot.beginPath();
+  plot.moveTo(cx, cy - 10);
+  plot.lineTo(cx - 7, cy + 7);
+  plot.lineTo(cx + 7, cy + 7);
+  plot.closePath();
+  plot.fill();
+
+  const sec = computeSectors(data);
+  formatSector($('secFront'), sec.front);
+  formatSector($('secLeft'), sec.left);
+  formatSector($('secRight'), sec.right);
+  formatSector($('secRear'), sec.rear);
+  if (envMode === 'scan') {
+    $('envSubtitle').textContent = `${data.ranges.length} rays · nearest ${data.nearest === null ? '—' : data.nearest.toFixed(2) + ' m'} · red ring = 0.35 m stop radius`;
+  }
+}
+
+function makeTable(headers, rows) {
+  return '<table><thead><tr>' + headers.map(h => '<th>' + esc(h) + '</th>').join('') +
+    '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => '<td>' + esc(c) + '</td>').join('') + '</tr>').join('') +
+    '</tbody></table>';
+}
+
+function renderDiagnostics(data) {
+  const s = data.streams || {};
+  if (s.wheels) {
+    const wRows = s.wheels.names.map((n, i) => [n, (s.wheels.rpm[i] ?? 0).toFixed(2) + ' RPM']);
+    $('diagWheels').innerHTML = makeTable(['Wheel', 'Measured speed'], wRows);
+  } else {
+    $('diagWheels').innerHTML = '<div class="muted">No wheel state stream.</div>';
+  }
+  if (s.boards) {
+    const bRows = Object.entries(s.boards).filter(([k]) => k !== 'age').map(([name, b]) => [
+      name, b.state, b.armed, `${b.pwm0} / ${b.pwm1}`, `${b.encoder0} / ${b.encoder1}`, `${b.errors0} / ${b.errors1}`
+    ]);
+    $('diagBoards').innerHTML = makeTable(['Controller', 'State', 'Armed', 'PWM 0/1', 'Encoders 0/1', 'Errors 0/1'], bRows);
+  } else {
+    $('diagBoards').innerHTML = '<div class="muted">No board diagnostics stream.</div>';
+  }
+  const pRows = [
+    ['Wheel /odom', s.odom ? s.odom.age.toFixed(2) + ' s' : '—', s.odom ? s.odom.x.toFixed(3) + ' m' : '—', s.odom ? s.odom.y.toFixed(3) + ' m' : '—', s.odom ? s.odom.yaw.toFixed(1) + '°' : '—'],
+    ['Fused candidate', s.fused ? s.fused.age.toFixed(2) + ' s' : '—', s.fused ? s.fused.x.toFixed(3) + ' m' : '—', s.fused ? s.fused.y.toFixed(3) + ' m' : '—', s.fused ? s.fused.yaw.toFixed(1) + '°' : '—'],
+  ];
+  $('diagPose').innerHTML = makeTable(['Source', 'Age', 'X', 'Y', 'Heading'], pRows);
+  if (s.imu) {
+    $('diagImu').innerHTML = makeTable(['Metric', 'X', 'Y', 'Z', 'Frame'], [
+      ['Gyro (°/s)', s.imu.gyro_dps[0].toFixed(2), s.imu.gyro_dps[1].toFixed(2), s.imu.gyro_dps[2].toFixed(2), s.imu.frame],
+      ['Accel (m/s²)', s.imu.accel_mps2[0].toFixed(2), s.imu.accel_mps2[1].toFixed(2), s.imu.accel_mps2[2].toFixed(2), s.imu.frame],
+    ]);
+  } else {
+    $('diagImu').innerHTML = '<div class="muted">No IMU stream.</div>';
+  }
+  if (s.lidar) {
+    const sec = computeSectors(s.lidar);
+    const sRows = ['front', 'left', 'right', 'rear'].map(k => [
+      k.toUpperCase(),
+      sec[k].length ? Math.min(...sec[k]).toFixed(2) + ' m' : '—',
+      String(sec[k].length),
+    ]);
+    $('diagSectors').innerHTML = makeTable(['Sector (±45°)', 'Nearest', 'Valid rays'], sRows);
+  } else {
+    $('diagSectors').innerHTML = '<div class="muted">No LiDAR stream.</div>';
+  }
+  const slim = structuredClone(data);
+  if (slim.streams?.lidar) slim.streams.lidar.ranges = `[${slim.streams.lidar.ranges.length} rays omitted]`;
+  delete slim.token;
+  $('rawJson').textContent = JSON.stringify(slim, null, 2);
+}
+
+$('downloadSnapshot').addEventListener('click', () => {
+  if (!latestData) return;
+  const copy = structuredClone(latestData);
+  delete copy.token;
+  const blob = new Blob([JSON.stringify(copy, null, 2)], {type: 'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'kenny-debugger-snapshot-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+async function refresh() {
+  const change = controlChange;
+  try {
+    const res = await fetch('/api/state', {cache: 'no-store'});
+    const data = await res.json();
+    latestData = data;
+    token = data.token;
+    const s = data.streams || {};
+    $('connection').textContent = 'Live · ' + new Date().toLocaleTimeString();
+    $('connection').className = 'connection good';
+
+    if (change === controlChange && !arming) armed = data.armed;
+    $('rpm').disabled = arming || data.arm_pending || armed;
+    $('pwm').disabled = $('rpm').disabled;
+    if (armed && !arming && data.armed) { $('rpm').value = data.wheel_rpm; $('pwm').value = data.pwm_limit; showPWM(); }
+    $('badge').textContent = data.navigating ? `NAV · ${data.nav_state}` : (armed ? (data.force_armed ? 'FORCE ARMED' : 'ARMED') : 'DISARMED');
+    $('badge').className = 'state-pill ' + (armed ? 'ok' : 'bad');
+    $('banner').className = 'banner' + (armed ? (data.navigating ? ' armed' : (data.force_armed ? ' warning' : ' armed')) : '');
+    if (data.navigating && data.nav_info) {
+      const ni = data.nav_info;
+      const statusText = data.nav_state === 'TURN_360'
+        ? `360° MPU turn: ${ni.turn360_deg ?? 0}° / 360° · ${ni.source} · gyro ${ni.gyro_z_dps ?? 0}°/s`
+        : data.nav_state === 'ARRIVAL_TURN_180'
+          ? `180° MPU turn: ${ni.turn180_deg ?? 0}° / 180° · ${ni.source} · dist ${ni.dist_m} m`
+          : `${data.nav_state} · ${ni.dist_m} m to goal · ${ni.source} err ${ni.err_deg}° · LiDAR ${ni.look_clear_m} m`;
+      $('goalReadout').textContent = statusText;
+      $('goalReadout').className = 'chip ok';
+      notice(`Navigating (${data.nav_state}): ${statusText}`);
+    } else if (!pendingPin && data.goal && !data.navigating) {
+      $('goalReadout').textContent = `Goal: (${data.goal.x.toFixed(2)}, ${data.goal.y.toFixed(2)}) m`;
+      $('goalReadout').className = 'chip';
+      $('sendGoalBtn').disabled = false;
+    }
+    $('turn360Btn').disabled = armed || arming || data.arm_pending || !data.bridge_ready || !data.joystick_available;
+    if (!armed && held) { held = false; stick = {x:0, y:0}; drawPad(); }
+
+    const boardEntries = s.boards ? Object.entries(s.boards).filter(([name]) => name !== 'age') : [];
+    const boardsReady = s.boards && s.boards.age < .35 && boardEntries.length === 2 &&
+      boardEntries.every(([, b]) => ['armed', 'pwm0', 'pwm1'].every(key => Number(b[key]) === 0));
+    const lidarOk = setHealth('laserHealth', s.lidar, .35);
+    const odomOk = setHealth('odomHealth', s.odom, .35);
+    const rgbOk = setHealth('rgbHealth', s.rgb, 1.0);
+    const depthOk = setHealth('depthHealth', s.depth, 1.0);
+    const imuOk = setHealth('imuHealth', s.imu, 1.0);
+    const fusedLive = Boolean(s.fused && s.fused.age < .5 && s.odom && s.odom.age < .5 && s.imu && s.imu.age < .5);
+    setHealth('fusedHealth', fusedLive ? s.fused : null, .5);
+
+    $('arm').disabled = armed || arming || data.arm_pending || !data.bridge_ready || !data.joystick_available;
+    $('bridgeBadge').textContent = data.bridge_ready ? 'Bridge: Ready' : 'Bridge: Offline';
+    $('bridgeBadge').className = 'badge ' + (data.bridge_ready ? 'good' : 'bad');
+    $('navBrief').textContent = `Bridge: ${data.bridge_ready ? 'Ready' : 'Offline'} · Nearest: ${s.lidar?.nearest != null ? s.lidar.nearest.toFixed(2) + ' m' : '—'}`;
+
+    // Interlock chips
+    $('intBridge').textContent = 'Bridge: ' + (data.bridge_ready ? 'Ready' : 'Offline');
+    $('intBridge').className = 'chip ' + (data.bridge_ready ? 'ok' : 'bad');
+    $('intLidar').textContent = 'LiDAR: ' + (lidarOk ? 'Fresh' : 'Stale');
+    $('intLidar').className = 'chip ' + (lidarOk ? 'ok' : 'bad');
+    $('intOdom').textContent = 'Odom: ' + (odomOk ? 'Fresh' : 'Stale');
+    $('intOdom').className = 'chip ' + (odomOk ? 'ok' : 'bad');
+    $('intBoards').textContent = 'Boards: ' + (boardsReady ? 'Zero PWM' : 'Not ready');
+    $('intBoards').className = 'chip ' + (boardsReady ? 'ok' : 'warn');
+
+    // Summary Card 1: Motor controller & odometry
+    if (s.wheels && s.wheels.age < 1 && s.odom) {
+      $('odomMetric').textContent = `x ${s.odom.x.toFixed(2)} m · y ${s.odom.y.toFixed(2)} m · yaw ${s.odom.yaw.toFixed(1)}°`;
+      $('wheelChips').innerHTML = s.wheels.names.map((n, i) => `<span class="chip">${esc(n.replace('_', ' '))}: ${(s.wheels.rpm[i] ?? 0).toFixed(1)} RPM</span>`).join('');
+      const hasErr = boardEntries.some(([, b]) => Number(b.errors0) > 0 || Number(b.errors1) > 0);
+      $('boardsBadge').textContent = hasErr ? 'Encoder err' : (armed ? 'Armed' : 'Disarmed');
+      $('boardsBadge').className = 'badge ' + (hasErr ? 'bad' : 'good');
+      $('boardSummary').textContent = boardEntries.map(([name, b]) =>
+        `${name.replace('kenny-wheel-', '')}: ${b.state} · PWM ${b.pwm0}/${b.pwm1} · err ${b.errors0}/${b.errors1}`
+      ).join('  |  ');
+    } else {
+      $('odomMetric').textContent = 'Wheel telemetry unavailable';
+      $('wheelChips').innerHTML = '';
+      $('boardsBadge').textContent = 'Offline';
+      $('boardsBadge').className = 'badge bad';
+      $('boardSummary').textContent = 'Close other serial owners and start the guarded drive bridge.';
+    }
+
+    // Summary Card 2: IMU provisional
+    if (imuOk) {
+      const [gx, gy, gz] = s.imu.gyro_dps;
+      $('imuMetric').textContent = `Z ${gz >= 0 ? '+' : ''}${gz.toFixed(1)} °/s`;
+      $('imuFrameBadge').textContent = `Live (${s.imu.age.toFixed(1)}s)`;
+      $('imuFrameBadge').className = 'badge good';
+      const pct = Math.min(50, Math.abs(gz) / 90 * 50);
+      $('imuYawFill').style.left = gz >= 0 ? '50%' : `${50 - pct}%`;
+      $('imuYawFill').style.width = `${pct}%`;
+      $('imuYawFill').style.background = gz >= 0 ? '#00e297' : '#3b8fff';
+      $('imuDetails').textContent = `Gyro X ${gx.toFixed(1)} · Y ${gy.toFixed(1)} · Z ${gz.toFixed(1)} °/s  |  Accel ${s.imu.accel_mps2.join(', ')} m/s²`;
+    } else {
+      $('imuMetric').textContent = 'IMU unavailable or stale';
+      $('imuFrameBadge').textContent = 'Offline';
+      $('imuFrameBadge').className = 'badge bad';
+      $('imuYawFill').style.width = '0';
+      $('imuDetails').textContent = 'Start pi5_imu_ros.py (--imu) to publish /kenny/imu/unverified.';
+    }
+
+    // Summary Card 3: Wheel + IMU candidate
+    if (fusedLive) {
+      const delta = ((s.fused.yaw - s.odom.yaw + 540) % 360) - 180;
+      $('fusedMetric').textContent = `x ${s.fused.x.toFixed(2)} m · y ${s.fused.y.toFixed(2)} m · ${s.fused.yaw.toFixed(1)}°`;
+      $('fusedBadge').textContent = `Live (${s.fused.age.toFixed(1)}s)`;
+      $('fusedBadge').className = 'badge good';
+      $('fusedChips').innerHTML =
+        `<span class="chip ok">EKF yaw ${s.fused.yaw.toFixed(1)}°</span>` +
+        `<span class="chip">Wheel yaw ${s.odom.yaw.toFixed(1)}°</span>` +
+        `<span class="chip">Δ ${delta >= 0 ? '+' : ''}${delta.toFixed(1)}°</span>`;
+    } else {
+      $('fusedMetric').textContent = 'Unavailable or stale';
+      $('fusedBadge').textContent = 'Offline';
+      $('fusedBadge').className = 'badge bad';
+      $('fusedChips').innerHTML = '';
+    }
+
+    // Vision captions
+    $('rgb').hidden = !rgbOk; $('rgbEmpty').hidden = rgbOk;
+    $('rgbCaption').textContent = rgbOk ? `Live RGB · ${s.rgb.width}×${s.rgb.height} · age ${s.rgb.age.toFixed(2)}s` : 'RGB camera unavailable or stale';
+    $('depth').hidden = !depthOk; $('depthEmpty').hidden = depthOk;
+    $('depthBrief').textContent = depthOk ? `Live · ${s.depth.width}×${s.depth.height} · ${s.depth.age.toFixed(2)}s` : 'Unavailable';
+
+    if (s.lidar && envMode === 'scan') renderScan(s.lidar);
+    if (envMode === 'live' && s.live_map) {
+      mapMeta = s.live_map;
+      drawMapCanvas();
+    } else if (envMode === 'map') {
+      drawMapCanvas();
+    }
+    if (page === 'diagnostics') renderDiagnostics(data);
+    if (data.error && !armed) notice(data.error);
+    else if (!armed && !data.error) notice(boardsReady && lidarOk && odomOk && data.bridge_ready ? 'All interlocks green. Ready to arm.' : 'Waiting for fresh LiDAR, odometry and zero-PWM boards.');
+  } catch (e) {
+    stop();
+    $('connection').textContent = 'Disconnected';
+    $('connection').className = 'connection bad';
+    $('badge').textContent = 'DISCONNECTED';
+    $('banner').className = 'banner danger';
+    $('arm').disabled = true;
+    notice(e.message);
+  }
+}
+
+function worldToCanvas(wx, wy) {
+  if (!mapMeta || !mapDrawRect) return null;
+  const px = (wx - mapMeta.origin_x) / mapMeta.resolution;
+  const py = mapMeta.height - (wy - mapMeta.origin_y) / mapMeta.resolution;
+  return [
+    mapDrawRect.x + (px / mapMeta.width) * mapDrawRect.w,
+    mapDrawRect.y + (py / mapMeta.height) * mapDrawRect.h,
+  ];
+}
+
+function drawMapCanvas() {
+  const cw = mapCanvas.width, ch = mapCanvas.height;
+  mapCtx.clearRect(0, 0, cw, ch);
+  mapCtx.imageSmoothingEnabled = false;
+  if (mapImg.complete && mapImg.naturalWidth > 0) {
+    const scale = Math.min(cw / mapImg.naturalWidth, ch / mapImg.naturalHeight);
+    const dw = mapImg.naturalWidth * scale, dh = mapImg.naturalHeight * scale;
+    const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+    mapDrawRect = {x: dx, y: dy, w: dw, h: dh};
+    mapCtx.drawImage(mapImg, dx, dy, dw, dh);
+  } else {
+    mapDrawRect = null;
+    mapCtx.fillStyle = '#aebbd0';
+    mapCtx.font = '600 13px sans-serif';
+    mapCtx.textAlign = 'center';
+    mapCtx.fillText(envMode === 'live' ? 'Waiting for live SLAM /map…' : 'No saved map loaded', cw / 2, ch / 2);
+    return;
+  }
+  // Draw Kenny's live MPU-fused pose (or wheel odom fallback) + look-ahead line.
+  const fused = latestData?.streams?.fused;
+  const pose = (fused && fused.age < 0.5) ? fused : latestData?.streams?.odom;
+  if (pose && mapMeta) {
+    const pt = worldToCanvas(pose.x, pose.y);
+    if (pt) {
+      const [rx, ry] = pt;
+      const rad = (pose.yaw || 0) * Math.PI / 180;
+      mapCtx.save();
+      mapCtx.translate(rx, ry);
+      mapCtx.rotate(-rad);
+      // Forward LiDAR look-ahead validation line
+      mapCtx.strokeStyle = '#3b8fff99';
+      mapCtx.lineWidth = 2;
+      mapCtx.setLineDash([4, 3]);
+      mapCtx.beginPath(); mapCtx.moveTo(10, 0); mapCtx.lineTo(42, 0); mapCtx.stroke();
+      mapCtx.setLineDash([]);
+      mapCtx.fillStyle = '#00e297';
+      mapCtx.strokeStyle = '#080e19';
+      mapCtx.lineWidth = 2;
+      mapCtx.beginPath();
+      mapCtx.moveTo(10, 0); mapCtx.lineTo(-7, -6); mapCtx.lineTo(-4, 0); mapCtx.lineTo(-7, 6);
+      mapCtx.closePath();
+      mapCtx.fill(); mapCtx.stroke();
+      mapCtx.restore();
+    }
+  }
+  // Draw active or pending goal pinpoint.
+  const pin = pendingPin || latestData?.goal;
+  if (pin && mapMeta) {
+    const pt = worldToCanvas(pin.x, pin.y);
+    if (pt) {
+      const [gx, gy] = pt;
+      mapCtx.save();
+      mapCtx.strokeStyle = pendingPin ? '#ffad42' : '#ff6478';
+      mapCtx.fillStyle = pendingPin ? '#ffad42' : '#ff6478';
+      mapCtx.lineWidth = 2.5;
+      mapCtx.beginPath(); mapCtx.arc(gx, gy, 11, 0, Math.PI * 2); mapCtx.stroke();
+      mapCtx.beginPath(); mapCtx.arc(gx, gy, 4, 0, Math.PI * 2); mapCtx.fill();
+      mapCtx.beginPath(); mapCtx.moveTo(gx - 15, gy); mapCtx.lineTo(gx + 15, gy); mapCtx.moveTo(gx, gy - 15); mapCtx.lineTo(gx, gy + 15); mapCtx.stroke();
+      mapCtx.font = '700 11px monospace';
+      mapCtx.fillText(`GOAL (${pin.x.toFixed(2)}, ${pin.y.toFixed(2)})`, gx + 14, gy - 8);
+      mapCtx.restore();
+    }
+  }
+}
+
+mapCanvas.addEventListener('click', e => {
+  if (!mapMeta || !mapDrawRect) return;
+  const rect = mapCanvas.getBoundingClientRect();
+  const cx = (e.clientX - rect.left) * (mapCanvas.width / rect.width);
+  const cy = (e.clientY - rect.top) * (mapCanvas.height / rect.height);
+  const px = ((cx - mapDrawRect.x) / mapDrawRect.w) * mapMeta.width;
+  const py = ((cy - mapDrawRect.y) / mapDrawRect.h) * mapMeta.height;
+  if (px < 0 || px > mapMeta.width || py < 0 || py > mapMeta.height) return;
+  const wx = mapMeta.origin_x + px * mapMeta.resolution;
+  const wy = mapMeta.origin_y + (mapMeta.height - py) * mapMeta.resolution;
+  pendingPin = {x: Number(wx.toFixed(2)), y: Number(wy.toFixed(2))};
+  $('sendGoalBtn').disabled = false;
+  $('goalReadout').textContent = `Pin: x ${pendingPin.x.toFixed(2)} m · y ${pendingPin.y.toFixed(2)} m`;
+  $('goalReadout').className = 'chip warn';
+  drawMapCanvas();
+});
+
+$('sendGoalBtn').addEventListener('click', async () => {
+  if (!pendingPin && !latestData?.goal) return;
+  try {
+    const target = pendingPin || latestData.goal;
+    if (pendingPin) {
+      await post('goal', {x: target.x, y: target.y, yaw: 0.0, source: envMode});
+      pendingPin = null;
+    }
+    await post('goal/go', {seconds: 35});
+    $('goalReadout').textContent = `Going to (${target.x.toFixed(2)}, ${target.y.toFixed(2)}) m`;
+    $('goalReadout').className = 'chip ok';
+    $('sendGoalBtn').disabled = true;
+    drawMapCanvas();
+  } catch (e) { notice(e.message); }
+});
+
+$('clearGoalBtn').addEventListener('click', async () => {
+  pendingPin = null;
+  $('sendGoalBtn').disabled = true;
+  $('goalReadout').textContent = 'Click map to drop goal pin';
+  $('goalReadout').className = 'chip';
+  if (token) post('goal/clear').catch(() => {});
+  drawMapCanvas();
+});
+
+mapImg.onload = drawMapCanvas;
+
+function loadLiveMap() {
+  if (latestData?.streams?.live_map) mapMeta = latestData.streams.live_map;
+  mapImg.src = `/api/live-map.png?t=${Date.now()}`;
+  $('envSubtitle').textContent = mapMeta ? `Live SLAM map (${mapMeta.width}×${mapMeta.height} · ${mapMeta.resolution} m/px)` : 'Waiting for live SLAM /map…';
+}
+
+function images() {
+  if (page !== 'overview') return;
+  const stamp = Date.now();
+  if (!$('rgb').hidden) $('rgb').src = `/api/rgb.jpg?t=${stamp}`;
+  if ($('depthPanel').open && !$('depth').hidden) $('depth').src = `/api/depth.jpg?t=${stamp}`;
+  if (envMode === 'live') mapImg.src = `/api/live-map.png?t=${stamp}`;
+}
+
 async function loadMaps() {
   try {
-    const response=await fetch('/api/maps',{cache:'no-store'}), maps=await response.json();
-    for(const map of maps) {
-      const option=document.createElement('option');option.value=map.id;option.textContent=map.label;
-      $('mapSelect').appendChild(option);
+    const res = await fetch('/api/maps', {cache: 'no-store'});
+    const maps = await res.json();
+    $('mapSelect').replaceChildren();
+    savedMapsMeta = {};
+    for (const map of maps) {
+      savedMapsMeta[map.id] = map;
+      const opt = document.createElement('option');
+      opt.value = map.id; opt.textContent = map.label;
+      $('mapSelect').appendChild(opt);
     }
-    if(!maps.length) { $('mapLabel').textContent='No saved map available';return; }
-    $('mapSelect').value=maps.some(m=>m.id==='earlier')?'earlier':maps[0].id;
-    showMap();
-  } catch(e) { $('mapLabel').textContent=`Map unavailable: ${e.message}` }
+    if (!maps.length) { $('mapLabel').textContent = 'No saved map available'; return; }
+    $('mapSelect').value = maps.some(m => m.id === 'earlier') ? 'earlier' : maps[0].id;
+    if (envMode === 'map') showMap();
+  } catch (e) { $('mapLabel').textContent = `Map unavailable: ${e.message}`; }
 }
 function showMap() {
-  const id=$('mapSelect').value;
-  const label=$('mapSelect').selectedOptions[0]?.textContent||'';
-  $('mapLabel').textContent=label+' — saved snapshot, not updated by the current sensors';
-  $('savedMap').src='/api/map/'+encodeURIComponent(id)+'.png';
+  const id = $('mapSelect').value;
+  const info = savedMapsMeta[id];
+  const label = $('mapSelect').selectedOptions[0]?.textContent || '';
+  mapMeta = info && info.width ? info : null;
+  mapImg.src = '/api/map/' + encodeURIComponent(id) + '.png';
+  $('mapLabel').textContent = label + ' — click anywhere to drop a goal pinpoint · green = Kenny · red = goal.';
+  if (envMode === 'map') $('envSubtitle').textContent = label;
 }
-$('mapSelect').addEventListener('change',showMap);
-drawPad();refresh();images();loadMaps();setInterval(refresh,300);setInterval(images,450);
+$('mapSelect').addEventListener('change', showMap);
+
+drawPad(); showPWM(); refresh(); images(); loadMaps();
+setInterval(refresh, 300);
+setInterval(images, 450);
 </script>
 </body>
 </html>

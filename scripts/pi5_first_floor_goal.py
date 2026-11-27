@@ -39,8 +39,12 @@ def parse_args(argv=None):
                       help="operator has placed Kenny on a clear, controlled floor, at the motor cutoff")
     parser.add_argument("--footprint-radius", type=float, help="measured center-to-edge radius plus margin, in meters")
     parser.add_argument("--stop-radius", type=float, help="LiDAR collision stop radius, in meters")
+    parser.add_argument("--distance", type=float, default=DISTANCE,
+                        help="forward Nav2 goal distance in meters (0.15..1.50, default 0.23)")
     parser.add_argument("--log-dir", type=Path, default=Path("/tmp/kenny-floor-goal"))
     args = parser.parse_args(argv)
+    if not math.isfinite(args.distance) or not 0.15 <= args.distance <= 1.50:
+        parser.error("--distance must be between 0.15 and 1.50 meters")
     if args.confirm_floor and (args.footprint_radius is None or args.stop_radius is None):
         parser.error("a floor test requires measured --footprint-radius and --stop-radius")
     args.footprint_radius = CLEARANCE if args.footprint_radius is None else args.footprint_radius
@@ -58,7 +62,7 @@ def bridge_command(physical):
     return args + ["--drive"] if physical else args
 
 
-def checked_grid(message, clearance=CLEARANCE):
+def checked_grid(message, clearance=CLEARANCE, *, clear_origin=None, clear_radius=0.0):
     """Convert ROS occupancy (bottom-up) to MapCheck's image (top-down)."""
     info = message.info
     if (info.width < 2 or info.height < 2 or not 0 < info.resolution < .3 or
@@ -70,12 +74,20 @@ def checked_grid(message, clearance=CLEARANCE):
     pixels = np.full(cells.shape, 205, dtype=np.uint8)  # unknown: not traversable
     pixels[(cells >= 0) & (cells < 20)] = 254
     pixels[cells >= 20] = 0
+    if clear_origin is not None and clear_radius > 0:
+        # Only clear unknown (-1) speckles inside the live-LiDAR-verified clear
+        # circle around the robot; never overwrite any occupied cell.
+        ys, xs = np.indices(cells.shape)
+        wx = info.origin.position.x + (xs + 0.5) * info.resolution
+        wy = info.origin.position.y + (ys + 0.5) * info.resolution
+        inside = (wx - clear_origin[0])**2 + (wy - clear_origin[1])**2 <= clear_radius**2
+        pixels[(cells < 0) & inside] = 254
     return MapCheck(pixels[::-1].copy(), info.resolution,
                     (info.origin.position.x, info.origin.position.y), .196, 0, clearance)
 
 
-def check_goal(grid, start, yaw):
-    goal = (start[0] + DISTANCE * math.cos(yaw), start[1] + DISTANCE * math.sin(yaw))
+def check_goal(grid, start, yaw, distance=DISTANCE):
+    goal = (start[0] + distance * math.cos(yaw), start[1] + distance * math.sin(yaw))
     grid.endpoint(start, "live start")
     grid.endpoint(goal, "first goal")
     grid.path([start, goal])
@@ -183,13 +195,13 @@ def main():
             raise RuntimeError(f"LiDAR preflight: age={age:.3f}s, frame={scan.header.frame_id}, "
                                f"valid={len(valid)}, nearest={min(valid, default=math.inf):.3f}m "
                                f"(need {minimum_range:.2f}m for this first-goal preflight)")
-        return odom, wheel, maps[-1][1]
+        return odom, wheel, maps[-1][1], min(valid)
 
     try:
         commands = (
             ("bridge", bridge_command(physical)),
             ("mapping", ["ros2", "launch", "scripts/pi5_mapping.launch.py",
-                         "laser_x:=0", "laser_y:=0", "laser_z:=0.22",
+                         "laser_x:=0", "laser_y:=0", "laser_z:=0.27",
                          "laser_roll:=0", "laser_pitch:=0", "laser_yaw:=0"]),
             ("nav2", ["ros2", "launch", "nav2_bringup", "navigation_launch.py",
                       "use_composition:=False", f"params_file:={params}"]),
@@ -224,14 +236,17 @@ def main():
         orientation = tf.transform.rotation
         yaw = math.atan2(2 * (orientation.w * orientation.z + orientation.x * orientation.y),
                          1 - 2 * (orientation.y**2 + orientation.z**2))
-        grid = checked_grid(current()[2], args.footprint_radius)
-        goal_xy = check_goal(grid, (px, py), yaw)
+        _, _, live_map, live_nearest = current()
+        grid = checked_grid(live_map, args.footprint_radius,
+                            clear_origin=(px, py),
+                            clear_radius=max(0.0, min(1.80, live_nearest - 0.15)))
+        goal_xy = check_goal(grid, (px, py), yaw, args.distance)
         def pose(point):
             message = PoseStamped()
             message.header.frame_id = "map"
             message.header.stamp = node.get_clock().now().to_msg()
-            message.pose.pose.position.x, message.pose.pose.position.y = point
-            message.pose.pose.orientation = orientation
+            message.pose.position.x, message.pose.position.y = point
+            message.pose.orientation = orientation
             return message
 
         planning = ComputePathToPose.Goal(start=pose((px, py)), goal=pose(goal_xy),
@@ -246,7 +261,7 @@ def main():
         if len(path) < 2:
             raise RuntimeError("Nav2 returned no physical route")
         length, clearance = grid.path([(px, py), *path, goal_xy])
-        if length > .42 or clearance < args.footprint_radius:
+        if length > max(.42, args.distance + .35) or clearance < args.footprint_radius:
             raise RuntimeError("Nav2 path too long or lacks known-free clearance")
         print(f"Live start=({px:.2f},{py:.2f}), short goal={tuple(round(v,2) for v in goal_xy)}; "
               f"path={length:.2f} m, conservative clearance={clearance:.2f} m", flush=True)
@@ -255,7 +270,7 @@ def main():
                   "Drive stayed disabled; no navigation goal was sent.", flush=True)
             return
 
-        initial_odom, initial_wheels, _ = current()
+        initial_odom, initial_wheels, _, _ = current()
         x0 = initial_odom.pose.pose.position.x
         y0 = initial_odom.pose.pose.position.y
         initial_positions = list(initial_wheels.position)
@@ -271,16 +286,18 @@ def main():
         if not handle.accepted:
             raise RuntimeError("Nav2 rejected the first physical goal")
         result_future = handle.get_result_async()
+        max_travel = max(MAX_TRAVEL, args.distance + .25)
+        max_seconds = max(MAX_SECONDS, args.distance * 25. + 8.)
         began = time.monotonic()
         while not result_future.done():
             rclpy.spin_once(node, timeout_sec=.04)
-            odom, wheel, _ = current()
+            odom, wheel, _, _ = current()
             travel = math.hypot(odom.pose.pose.position.x - x0, odom.pose.pose.position.y - y0)
             changed = [abs(a - b) * 1320 / math.tau for a, b in zip(wheel.position, initial_positions)]
-            if travel > MAX_TRAVEL:
-                raise RuntimeError(f"odometry exceeded {MAX_TRAVEL:.2f} m bound")
-            if time.monotonic() - began > MAX_SECONDS:
-                raise RuntimeError("first floor goal exceeded 12 s")
+            if travel > max_travel:
+                raise RuntimeError(f"odometry exceeded {max_travel:.2f} m bound")
+            if time.monotonic() - began > max_seconds:
+                raise RuntimeError(f"floor goal exceeded {max_seconds:.0f} s")
             if time.monotonic() - began > 2. and min(changed) < 5:
                 raise RuntimeError(f"all four wheels did not move (ticks: {[round(v) for v in changed]})")
             if any(worker.poll() is not None for worker in workers.values()):
@@ -290,7 +307,7 @@ def main():
             raise RuntimeError(f"Nav2 goal failed, status={reply.status}, code={reply.result.error_code}")
         enable(False)
         enable_requested = False
-        odom, wheel, _ = current()
+        odom, wheel, _, _ = current()
         print(f"PHYSICAL GOAL SUCCEEDED: odom shift "
               f"{math.hypot(odom.pose.pose.position.x-x0, odom.pose.pose.position.y-y0):.3f} m; "
               f"per-wheel encoder ticks "

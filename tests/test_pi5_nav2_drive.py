@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.pi5_drive_dry_run import DryRunGate
-from scripts.pi5_nav2_drive import Pair, WheelServo, prepare_nav2_enable, startup_cap, valid_manual_pwm
+from scripts.pi5_nav2_drive import Pair, WheelServo, prepare_nav2_enable, startup_cap, sync_wheel_targets, valid_manual_pwm
 
 
 class Board:
@@ -143,7 +143,7 @@ class TestDrive(unittest.TestCase):
         backed_off = servo.update(12, 40, .05, .45)
         self.assertLess(backed_off, running)
         with self.assertRaises(RuntimeError):
-            servo.update(12, 130, .05, .50)
+            servo.update(12, 230, .05, .50)
 
     def test_single_startup_twitch_does_not_extend_stall_deadline(self):
         servo = WheelServo(pwm_cap=140)
@@ -163,7 +163,7 @@ class TestDrive(unittest.TestCase):
         with self.assertRaises(ValueError):
             valid_manual_pwm(100, ceiling=75)
         servo = WheelServo(pwm_cap=100)
-        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(5)], [60, 71, 82, 93, 100])
+        self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(3)], [90, 100, 100])
         pair = Pair([Board(), Board()], drive_cap=140)
         pair.drive_cap = valid_manual_pwm(100, pair.drive_cap)
         pair.arm()
@@ -178,4 +178,15 @@ class TestDrive(unittest.TestCase):
         reduced = servo.update(10, 40, .05, .05)
         self.assertLess(reduced, duty)
         with self.assertRaisesRegex(RuntimeError, "envelope"):
-            servo.update(10, 130, .05, .10)
+            servo.update(10, 230, .05, .10)
+
+    def test_sync_wheel_targets_matches_faster_side_to_slower_side_on_turns(self):
+        # During breakaway (< 5 RPM on any wheel), never throttle either side.
+        breakaway = sync_wheel_targets((-70.0, -70.0, 70.0, 70.0), (-28.0, -28.0, 0.0, 20.0))
+        self.assertEqual(breakaway, (-70.0, -70.0, 70.0, 70.0))
+        # Once all 4 wheels are moving: left side at 49 RPM (70%), right side at 65 RPM (93%).
+        synced = sync_wheel_targets((-70.0, -70.0, 70.0, 70.0), (-49.0, -49.0, 65.0, 65.0))
+        self.assertEqual(synced[0], -70.0)
+        self.assertEqual(synced[1], -70.0)
+        self.assertAlmostEqual(synced[2], 52.5, places=1)
+        self.assertAlmostEqual(synced[3], 52.5, places=1)
