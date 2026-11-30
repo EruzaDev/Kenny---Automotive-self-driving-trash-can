@@ -218,29 +218,12 @@ def _rdp(points, epsilon):
 
 
 def _snap_architectural_polygon(pts, snap_deg=14.0, min_edge_m=0.18):
-    """Snap near-orthogonal wall edges to crisp architectural lines and remove tiny jogs."""
+    """Snap near-orthogonal wall edges to fixed world axes (0/90 deg) so walls never tilt between SLAM updates."""
     if len(pts) < 3:
         return pts
 
-    # 1. Estimate dominant orientation (mod 90 deg) weighted by edge length
-    sin_sum = 0.0
-    cos_sum = 0.0
-    n = len(pts)
-    for i in range(n):
-        a = pts[i]
-        b = pts[(i + 1) % n]
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        length = math.hypot(dx, dy)
-        if length < 0.15:
-            continue
-        ang = math.atan2(dy, dx)
-        sin_sum += length * math.sin(4.0 * ang)
-        cos_sum += length * math.cos(4.0 * ang)
-    base_angle = 0.25 * math.atan2(sin_sum, cos_sum) if (abs(sin_sum) + abs(cos_sum)) > 1e-6 else 0.0
-
-    # 2. Rotate into dominant room frame, snap nearly horizontal/vertical segments, rotate back
-    ca, sa = math.cos(-base_angle), math.sin(-base_angle)
-    rot = [[x * ca - y * sa, x * sa + y * ca] for x, y in pts]
+    # Lock to world axes (0 deg / 90 deg) so incremental SLAM never rotates existing walls.
+    rot = [[float(x), float(y)] for x, y in pts]
     thresh = math.radians(snap_deg)
     for i in range(len(rot)):
         a = rot[i]
@@ -256,7 +239,7 @@ def _snap_architectural_polygon(pts, snap_deg=14.0, min_edge_m=0.18):
             mid_x = 0.5 * (a[0] + b[0])
             a[0] = b[0] = mid_x
 
-    # 3. Drop tiny edges & collinear redundant vertices
+    # Drop tiny edges & collinear redundant vertices
     cleaned = []
     for p in rot:
         if not cleaned or math.hypot(p[0] - cleaned[-1][0], p[1] - cleaned[-1][1]) >= min_edge_m:
@@ -283,8 +266,7 @@ def _snap_architectural_polygon(pts, snap_deg=14.0, min_edge_m=0.18):
         if len(pruned) >= 3:
             cleaned = pruned
 
-    cb, sb = math.cos(base_angle), math.sin(base_angle)
-    return [(round(x * cb - y * sb, 3), round(x * sb + y * cb, 3)) for x, y in cleaned]
+    return [(round(x, 3), round(y, 3)) for x, y in cleaned]
 
 
 def _polygon_area(pts):
@@ -299,7 +281,15 @@ def _polygon_area(pts):
     return abs(area) * 0.5
 
 
-def vectorize_room_map(gray_image, meta, *, map_name="Kenny_Live_Room_Map", robot_pose=None):
+def vectorize_room_map(
+    gray_image,
+    meta,
+    *,
+    map_name="Kenny SLAM Map",
+    map_id="kenny-slam-live",
+    robot_pose=None,
+    prev_bounds=None,
+):
     """Convert a grayscale ROS OccupancyGrid image into a clean room-like floorplan dict.
 
     gray_image: 2D uint8 numpy array (row 0 = North/+Y, >=200 free, <=60 occupied)
@@ -436,17 +426,22 @@ def vectorize_room_map(gray_image, meta, *, map_name="Kenny_Live_Room_Map", robo
                 "label": "Obstacle",
             })
 
-    # Tight viewport bounds around rooms + origin + robot with 0.6m architectural margin
-    pad = 0.6
-    min_wx = min(all_x) - pad
-    max_wx = max(all_x) + pad
-    min_wy = min(all_y) - pad
-    max_wy = max(all_y) + pad
-    width_m = round(max(2.0, max_wx - min_wx), 3)
-    height_m = round(max(2.0, max_wy - min_wy), 3)
+    # Monotonic 1m-quantized viewport bounds so the existing room stays pinned in
+    # place on screen and smoothly expands outward as Kenny explores (like SLAM).
+    min_wx = float(math.floor(min(min(all_x) - 0.8, -3.0)))
+    max_wx = float(math.ceil(max(max(all_x) + 0.8, 3.0)))
+    min_wy = float(math.floor(min(min(all_y) - 0.8, -3.0)))
+    max_wy = float(math.ceil(max(max(all_y) + 0.8, 3.0)))
+    if prev_bounds is not None:
+        min_wx = min(min_wx, prev_bounds[0])
+        max_wx = max(max_wx, prev_bounds[1])
+        min_wy = min(min_wy, prev_bounds[2])
+        max_wy = max(max_wy, prev_bounds[3])
+    width_m = round(max(4.0, max_wx - min_wx), 3)
+    height_m = round(max(4.0, max_wy - min_wy), 3)
 
     return {
-        "id": f"kenny-room-{int(time.time())}",
+        "id": map_id,
         "name": map_name,
         "resolution": res,
         "widthMeters": width_m,
@@ -685,6 +680,7 @@ class KennyRenderBridge:
         self.last_map_push = 0.0
         self.cells_since_push = 0
         self.live_map_pushed = False
+        self.viewport_bounds = None
         self.last_uploaded_floorplan = None
         self.cached_map_pushed = False
         self.handled_commands = set()
@@ -821,22 +817,31 @@ class KennyRenderBridge:
                     should_push = (
                         force
                         or not self.live_map_pushed
-                        or self.cells_since_push >= 120  # >= ~0.30 m^2 new floor
-                        or (self.cells_since_push >= 40 and since_push >= 15.0)
+                        or self.cells_since_push >= 80  # >= ~0.20 m^2 new floor while travelling
+                        or (self.cells_since_push >= 30 and since_push >= 8.0)
                     )
                     if should_push and self.world_map.grid is not None:
                         c_meta = self.world_map.meta()
                         floorplan = vectorize_room_map(
                             self.world_map.grid,
                             c_meta,
-                            map_name="Kenny_Persistent_Room_Map",
+                            map_name="Kenny SLAM Map",
+                            map_id="kenny-slam-live",
                             robot_pose=pose,
+                            prev_bounds=self.viewport_bounds,
+                        )
+                        ox0, oy0 = floorplan["origin"][0], floorplan["origin"][1]
+                        self.viewport_bounds = (
+                            ox0,
+                            ox0 + floorplan["widthMeters"],
+                            oy0,
+                            oy0 + floorplan["heightMeters"],
                         )
                         self.world_map.save()
                         self._save_local_cache(floorplan, png_bytes=png_bytes, live_meta=c_meta)
                         self._push_floorplan(
                             floorplan,
-                            label=f"persistent room map (+{self.cells_since_push} new cells)",
+                            label=f"incremental SLAM map (+{self.cells_since_push} new cells)",
                         )
                         self.cells_since_push = 0
                         self.last_map_push = now

@@ -39,9 +39,10 @@ BASE_X = 0.0
 BASE_Y = 0.0
 BASE_YAW = 0.0
 BASE_YAW_TOLERANCE_DEG = 10.0
-GOAL_STOP_DIST = 0.12
-GOAL_OVERSHOOT_ARM_DIST = 0.25
+GOAL_STOP_DIST = 0.16
+GOAL_OVERSHOOT_ARM_DIST = 0.35
 GOAL_OVERSHOOT_MARGIN = 0.04
+GOAL_FINAL_APPROACH_DIST = 0.65
 EMERGENCY_STOP_FRONT = 0.30
 EMERGENCY_STOP_LOOK = 0.28
 EMERGENCY_STOP_REAR = 0.35
@@ -415,6 +416,7 @@ class State:
         self.nav_progress_time = 0.
         self.nav_progress_pose = None
         self.nav_min_dist = math.inf
+        self.nav_approached_goal = False
         self.nav_prev_yaw = None
         self.nav_prev_yaw_time = 0.
         self.base_pos_reached = False
@@ -564,6 +566,7 @@ class State:
             self.nav_progress_time = now
             self.nav_progress_pose = None
             self.nav_min_dist = math.inf
+            self.nav_approached_goal = False
             self.nav_prev_yaw = None
             self.nav_prev_yaw_time = now
             self.base_pos_reached = False
@@ -715,6 +718,7 @@ class State:
             self.nav_progress_time = now
             self.nav_progress_pose = None
             self.nav_min_dist = math.inf
+            self.nav_approached_goal = False
             self.nav_prev_yaw = None
             self.nav_prev_yaw_time = now
             self.base_pos_reached = False
@@ -852,9 +856,11 @@ class State:
         wp_dx = wx - pose["x"]
         wp_dy = wy - pose["y"]
         front, left, right, rear, look_clear = self._lidar_sectors()
-        target_yaw = math.atan2(goal_dy, goal_dx) if dist < 0.45 else math.atan2(wp_dy, wp_dx)
+        goal_yaw = math.atan2(goal_dy, goal_dx)
+        target_yaw = goal_yaw if dist < GOAL_FINAL_APPROACH_DIST else math.atan2(wp_dy, wp_dx)
         cur_yaw = math.radians(pose["yaw"])
         err = (target_yaw - cur_yaw + math.pi) % math.tau - math.pi
+        goal_err = (goal_yaw - cur_yaw + math.pi) % math.tau - math.pi
         gyro_z = self._measure_yaw_rate_dps(now, cur_yaw)
         is_return_base = self.goal.get("source") == "return_to_base"
         self.nav_info = {
@@ -917,18 +923,44 @@ class State:
             self.disarm(f"Emergency obstacle stop (front {front:.2f} m, rear {rear:.2f} m)")
             return (0.0, 0.0)
 
-        # Precision final approach (< 0.45 m): rotate in place to aim dead-on
-        # at the pin (<= 8 deg hysteresis), then creep straight in.
-        if dist < 0.45:
-            turn_thresh = math.radians(8.0) if self.nav_state == "TURN_TO_GOAL" else math.radians(16.0)
-            if abs(err) > turn_thresh:
+        # Precision final approach (< 0.65 m): never drive forward if the goal is
+        # off to the side or behind Kenny; spin cleanly in place to aim dead-on
+        # at the pin (<= 8 deg hysteresis), then creep straight in with tapered speed.
+        if dist < GOAL_FINAL_APPROACH_DIST:
+            if abs(goal_err) <= math.radians(45.0):
+                self.nav_approached_goal = True
+            turn_thresh = math.radians(8.0) if self.nav_state == "TURN_TO_GOAL" else math.radians(14.0)
+            if abs(goal_err) > turn_thresh:
+                # If Kenny was approaching the pin, passed close beside it, and the goal
+                # is now behind it, stop right here instead of driving past or orbiting.
+                if (
+                    getattr(self, "nav_approached_goal", False)
+                    and self.nav_min_dist <= GOAL_OVERSHOOT_ARM_DIST
+                    and abs(goal_err) > math.radians(75.0)
+                ):
+                    if is_return_base:
+                        self.base_pos_reached = True
+                        base_yaw_err = (BASE_YAW - cur_yaw + math.pi) % math.tau - math.pi
+                        if abs(base_yaw_err) <= math.radians(BASE_YAW_TOLERANCE_DEG):
+                            self.disarm(f"Returned to base (closest {self.nav_min_dist:.2f} m, 0.0°) [{pose_source}]")
+                            return (0.0, 0.0)
+                        self.nav_state = "ALIGN_BASE_YAW"
+                        return self._in_place_spin(now, 1.0 if base_yaw_err > 0 else -1.0, front, rear, gyro_z, err_rad=base_yaw_err)
+                    self.disarm(f"Goal reached (passed at {self.nav_min_dist:.2f} m; {pose_source})")
+                    return (0.0, 0.0)
                 self.nav_state = "TURN_TO_GOAL"
-                return self._turn_toward(now, err, front, rear, gyro_z)
+                return self._turn_toward(now, goal_err, front, rear, gyro_z)
             self.nav_state = "FINAL_APPROACH"
-            speed = max(0.06, 0.14 * (dist / 0.45)) * max(0.4, math.cos(err))
+            speed = max(0.05, 0.13 * (dist / GOAL_FINAL_APPROACH_DIST)) * max(0.0, math.cos(goal_err))
             gyro_rad = math.radians(gyro_z)
-            wz = max(-0.85, min(0.85, 1.8 * err - 0.18 * gyro_rad))
+            wz = max(-0.85, min(0.85, 1.8 * goal_err - 0.18 * gyro_rad))
             return (speed, wz)
+
+        # Even outside final approach (0.65..0.90 m), never drive forward if
+        # the goal is already beside or behind Kenny (> 65 deg off heading).
+        if dist < 0.90 and abs(goal_err) > math.radians(65.0):
+            self.nav_state = "TURN_TO_GOAL"
+            return self._turn_toward(now, goal_err, front, rear, gyro_z)
 
         if self.nav_state == "REVERSE":
             if rear < EMERGENCY_STOP_REAR:
