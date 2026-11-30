@@ -363,11 +363,13 @@ footer{
         <div class="card-title"><h2>Live vision</h2><span class="badge">RGB + depth</span></div>
         <div class="vision-frame">
           <img id="rgb" alt="RGB camera" hidden>
+          <canvas id="rgbOverlay" width="640" height="480" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></canvas>
           <div id="rgbEmpty" class="empty">Waiting for RGB frames…</div>
         </div>
         <div id="rgbCaption" class="muted" style="margin-top:6px">Waiting for RGB…</div>
         <div id="gestureBar" style="margin-top:10px;padding:10px 12px;background:var(--well);border:1px solid var(--line);border-radius:11px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px">
           <span id="lidBadge" class="badge">Lid: Offline</span>
+          <span id="mpBadge" class="badge">MP: Standby</span>
           <span id="gestureReadout" class="muted mono" style="font-size:11px;flex:1;min-width:160px">Gesture controller not running</span>
           <button id="openLidBtn" type="button" class="mini-btn" disabled>Open 60°</button>
           <button id="closeLidBtn" type="button" class="mini-btn" disabled>Close 0°</button>
@@ -1071,6 +1073,61 @@ function showMap() {
 }
 $('mapSelect').addEventListener('change', showMap);
 
+const MP_HAND_EDGES = [
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]
+];
+
+function drawMediaPipeOverlay(g) {
+  const c = $('rgbOverlay');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!g || !g.available) return;
+  const status = g.validation_status || 'idle';
+  const stroke = status === 'verified' ? '#00e699' : status === 'rejected' ? '#ff6b81' : '#4cc9f0';
+  if (Array.isArray(g.hand_box) && g.hand_box.length === 4) {
+    const [x1, y1, x2, y2] = g.hand_box;
+    const bx = x1 * c.width, by = y1 * c.height;
+    const bw = (x2 - x1) * c.width, bh = (y2 - y1) * c.height;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(bx, by, bw, bh);
+    const tag = status === 'verified'
+      ? `MP ✓ ${g.stable_gesture || g.raw_gesture || ''}`
+      : status === 'rejected'
+        ? `MP ✗ ${g.mediapipe_reason || 'mismatch'}`
+        : `MP Hand (${g.joint_hint || 'tracking'})`;
+    ctx.font = '700 13px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(tag).width + 12;
+    const ly = Math.max(22, by - 6);
+    ctx.fillStyle = 'rgba(8,14,25,0.82)';
+    ctx.fillRect(bx, ly - 17, tw, 20);
+    ctx.fillStyle = stroke;
+    ctx.fillText(tag, bx + 6, ly - 3);
+  }
+  if (Array.isArray(g.hand_landmarks) && g.hand_landmarks.length === 21) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 2;
+    for (const [a, b] of MP_HAND_EDGES) {
+      const pa = g.hand_landmarks[a], pb = g.hand_landmarks[b];
+      ctx.beginPath();
+      ctx.moveTo(pa[0] * c.width, pa[1] * c.height);
+      ctx.lineTo(pb[0] * c.width, pb[1] * c.height);
+      ctx.stroke();
+    }
+    for (const pt of g.hand_landmarks) {
+      ctx.beginPath();
+      ctx.arc(pt[0] * c.width, pt[1] * c.height, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+  }
+}
+
 async function refreshGesture() {
   try {
     const res = await fetch('/api/gesture', {cache: 'no-store'});
@@ -1079,19 +1136,39 @@ async function refreshGesture() {
     const connected = Boolean(g.connected);
     $('openLidBtn').disabled = !connected;
     $('closeLidBtn').disabled = !connected;
+    drawMediaPipeOverlay(g);
     if (!available) {
       $('lidBadge').textContent = 'Lid: Offline';
       $('lidBadge').className = 'badge';
+      $('mpBadge').textContent = 'MP: Offline';
+      $('mpBadge').className = 'badge';
       $('gestureReadout').textContent = 'Gesture controller not running';
       return;
     }
     const angle = g.angle != null ? `${g.angle}°` : '—';
     $('lidBadge').textContent = connected ? `Lid: ${g.angle === 60 ? 'OPEN' : g.angle === 0 ? 'CLOSED' : angle} (${angle})` : 'Arduino: Disconnected';
     $('lidBadge').className = connected ? (g.angle > 0 ? 'badge good' : 'badge') : 'badge bad';
+
+    const vStatus = g.validation_status || 'idle';
+    if (vStatus === 'verified') {
+      $('mpBadge').textContent = `MP: Verified ✓ (${g.joint_hint || 'ok'})`;
+      $('mpBadge').className = 'badge good';
+    } else if (vStatus === 'rejected') {
+      $('mpBadge').textContent = 'MP: Rejected ✗';
+      $('mpBadge').className = 'badge bad';
+    } else if (g.hand_landmarks) {
+      $('mpBadge').textContent = 'MP: 21-Joint Tracked';
+      $('mpBadge').className = 'badge';
+    } else {
+      $('mpBadge').textContent = g.mediapipe_enabled === false ? 'MP: Disabled' : 'MP: Standby';
+      $('mpBadge').className = 'badge';
+    }
+
     const gest = g.stable_gesture || g.raw_gesture || 'none';
     const conf = g.confidence ? ` ${(g.confidence * 100).toFixed(0)}%` : '';
-    const joint = g.joint_verified ? ' · joint✓' : '';
-    $('gestureReadout').textContent = `Gesture: ${gest}${conf}${joint} · ${g.hand_status || ''}${g.port ? ` · ${g.port}` : ''}`;
+    const yoloInfo = g.yolo_gesture ? ` · YOLO=${g.yolo_gesture} ${(g.yolo_confidence * 100).toFixed(0)}%` : '';
+    const mpInfo = g.mediapipe_reason ? ` · ${g.mediapipe_reason}` : '';
+    $('gestureReadout').textContent = `Gesture: ${gest}${conf}${yoloInfo}${mpInfo}${g.port ? ` · ${g.port}` : ''}`;
   } catch (_) {}
 }
 $('openLidBtn').addEventListener('click', () => post('lid', {action: 'open'}).then(refreshGesture).catch(e => notice(e.message)));

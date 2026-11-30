@@ -16,6 +16,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -145,6 +146,92 @@ def trigger_return_to_base(base_url: str, seconds: float = 45.0, timeout: float 
         return False, str(exc)
 
 
+def classify_mediapipe_pose(points: Any, width: int, height: int) -> tuple[str, str]:
+    """Strict 21-joint MediaPipe hand-pose classifier with human-readable validation reason."""
+    if not points or len(points) != 21 or width <= 0 or height <= 0:
+        return "unknown", "no 21-joint landmarks"
+
+    def dist(a: Any, b: Any) -> float:
+        return math.hypot((float(a.x) - float(b.x)) * width, (float(a.y) - float(b.y)) * height)
+
+    wrist = points[0]
+    finger_ratios = [
+        dist(points[tip], wrist) / max(dist(points[pip], wrist), 1.0)
+        for tip, pip in ((8, 6), (12, 10), (16, 14), (20, 18))
+    ]
+    palm_width = max(dist(points[5], points[17]), 1.0)
+    thumb_index_gap = dist(points[4], points[8]) / palm_width
+
+    # Explicit thumb-up geometry (distinguishes real thumbs-up from a random closed fist)
+    thumb_tip_y = float(points[4].y) * height
+    thumb_ip_y = float(points[3].y) * height
+    thumb_mcp_y = float(points[2].y) * height
+    index_mcp_y = float(points[5].y) * height
+    thumb_ext = dist(points[4], points[2]) / palm_width
+    thumb_pointing_up = (
+        thumb_tip_y < thumb_ip_y - 4.0
+        and thumb_tip_y < thumb_mcp_y - 8.0
+        and thumb_tip_y < index_mcp_y
+        and thumb_ext > 0.45
+    )
+
+    if all(r > 1.24 for r in finger_ratios) and thumb_index_gap > 0.45:
+        return "open_palm", "4 fingers extended"
+    if thumb_index_gap < 0.52 and finger_ratios[0] < 1.32 and all(r > 1.15 for r in finger_ratios[1:]):
+        return "ok", "thumb-index pinch + 3 fingers up"
+    if all(r < 1.05 for r in finger_ratios):
+        if thumb_pointing_up:
+            return "like", "thumb up + 4 curled"
+        return "unknown", "closed fist (thumb not up)"
+    return "unknown", "ambiguous finger pose"
+
+
+def validate_gesture_with_mediapipe(
+    raw_gesture: str | None,
+    top_conf: float,
+    scores: dict[str, float],
+    landmarks: Any,
+    width: int,
+    height: int,
+    classes: list[str],
+    *,
+    strict: bool = True,
+    min_consensus_score: float = 0.25,
+) -> tuple[str | None, float, str, bool, str, str]:
+    """Cross-validate YOLO classification against MediaPipe 21-joint landmarks.
+
+    Returns (validated_gesture, conf, mp_hint, verified, validation_status, mp_reason).
+    """
+    mp_hint, mp_reason = classify_mediapipe_pose(landmarks, width, height)
+    mapped_mp = mp_hint
+    if mapped_mp == "like" and "like" not in classes and "thumbs_up" in classes:
+        mapped_mp = "thumbs_up"
+
+    if mapped_mp != "unknown" and mapped_mp in classes:
+        mp_score = float(scores.get(mapped_mp, 0.0))
+        if raw_gesture == mapped_mp:
+            return mapped_mp, max(float(top_conf), mp_score), mapped_mp, True, "verified", mp_reason
+        if mp_score >= min_consensus_score:
+            return mapped_mp, mp_score, mapped_mp, True, "verified", f"{mp_reason} (MP corrected)"
+        if strict:
+            return (
+                None,
+                float(top_conf),
+                mapped_mp,
+                False,
+                "rejected",
+                f"mismatch: YOLO={raw_gesture or 'none'} vs MP={mapped_mp}",
+            )
+        return raw_gesture, float(top_conf), mapped_mp, False, "unverified", mp_reason
+
+    # MediaPipe could not confirm a known gesture pose
+    if strict:
+        if raw_gesture is not None:
+            return None, float(top_conf), "unknown", False, "rejected", f"MP unconfirmed ({mp_reason})"
+        return None, float(top_conf), "unknown", False, "idle", mp_reason
+    return raw_gesture, float(top_conf), "unknown", False, "unverified", mp_reason
+
+
 class GestureState:
     """Thread-safe telemetry and manual servo command hub."""
 
@@ -161,9 +248,17 @@ class GestureState:
             "angle": None,
             "raw_gesture": None,
             "stable_gesture": None,
+            "yolo_gesture": None,
+            "yolo_confidence": 0.0,
             "confidence": 0.0,
             "joint_hint": "unknown",
             "joint_verified": False,
+            "mediapipe_enabled": True,
+            "mediapipe_strict": True,
+            "mediapipe_reason": "",
+            "validation_status": "idle",
+            "hand_box": None,
+            "hand_landmarks": None,
             "hand_status": "starting",
             "frame_source": None,
             "frames_processed": 0,
@@ -255,6 +350,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", type=Path, default=None, help="YOLO .pt checkpoint (default: KENNY-YOLO default).")
     parser.add_argument("--hand-model", type=Path, default=None, help="MediaPipe hand_landmarker.task path.")
     parser.add_argument("--no-mediapipe", action="store_true", help="Disable MediaPipe hand cropping & pose check.")
+    parser.add_argument(
+        "--no-strict-mediapipe",
+        action="store_true",
+        help="Allow YOLO gestures without strict MediaPipe 21-joint agreement (default: strict validation ON).",
+    )
     parser.add_argument("--device", default="cpu", help="Inference device (default: cpu).")
     parser.add_argument("--rgb-url", default=DEFAULT_RGB_URL, help="HTTP JPEG stream URL from pi5_web_debugger.py.")
     parser.add_argument("--camera", type=int, default=None, help="Direct OpenCV camera index (overrides --rgb-url).")
@@ -379,23 +479,60 @@ def main(argv: list[str] | None = None) -> int:
                 continue
 
             frames += 1
+            h_img, w_img = rgb.shape[:2]
             joint_hint = "unknown"
             joint_verified = False
+            mp_reason = ""
+            validation_status = "idle"
+            yolo_gesture = None
+            yolo_conf = 0.0
+            norm_box = None
+            norm_landmarks = None
             hand_status = "full frame"
+            strict_mp = not args.no_strict_mediapipe
 
             if hand_gate is not None:
-                crop_image, _box, _landmarks, joint_hint, reason = hand_gate.detect_and_crop(rgb)
+                crop_image, box, landmarks, _legacy_hint, reason = hand_gate.detect_and_crop(rgb)
+                if box is not None and w_img > 0 and h_img > 0:
+                    norm_box = [
+                        round(box[0] / w_img, 4),
+                        round(box[1] / h_img, 4),
+                        round(box[2] / w_img, 4),
+                        round(box[3] / h_img, 4),
+                    ]
+                if landmarks and len(landmarks) == 21:
+                    norm_landmarks = [[round(float(p.x), 4), round(float(p.y), 4)] for p in landmarks]
+
                 if crop_image is None:
                     raw_gesture, conf, scores = None, 0.0, {}
                     hand_status = reason or "No hand detected"
+                    validation_status = "no_hand"
+                    mp_reason = hand_status
                 else:
-                    raw_gesture, conf, scores = classifier.predict(crop_image, confidence=args.confidence)
-                    raw_gesture, conf, joint_verified = gs.reconcile_gesture(
-                        raw_gesture, conf, scores, joint_hint, classifier.classes
+                    yolo_gesture, yolo_conf, scores = classifier.predict(crop_image, confidence=args.confidence)
+                    raw_gesture, conf, joint_hint, joint_verified, validation_status, mp_reason = (
+                        validate_gesture_with_mediapipe(
+                            yolo_gesture,
+                            yolo_conf,
+                            scores,
+                            landmarks,
+                            w_img,
+                            h_img,
+                            classifier.classes,
+                            strict=strict_mp,
+                        )
                     )
-                    hand_status = f"hand OK (joint: {joint_hint})" if joint_verified else "hand OK"
+                    if joint_verified:
+                        hand_status = f"MP verified ({joint_hint}: {mp_reason})"
+                    elif validation_status == "rejected":
+                        hand_status = f"MP rejected ({mp_reason})"
+                    else:
+                        hand_status = f"hand tracked ({mp_reason})"
             else:
-                raw_gesture, conf, scores = classifier.predict(Image.fromarray(rgb), confidence=args.confidence)
+                yolo_gesture, yolo_conf, scores = classifier.predict(Image.fromarray(rgb), confidence=args.confidence)
+                raw_gesture, conf = yolo_gesture, yolo_conf
+                validation_status = "unverified"
+                mp_reason = "MediaPipe disabled"
 
             stable_gesture = stabilizer.update(raw_gesture)
             if stable_gesture == "ok":
@@ -417,9 +554,17 @@ def main(argv: list[str] | None = None) -> int:
             state.update(
                 raw_gesture=raw_gesture,
                 stable_gesture=stable_gesture,
+                yolo_gesture=yolo_gesture,
+                yolo_confidence=round(float(yolo_conf), 3),
                 confidence=round(float(conf), 3),
                 joint_hint=joint_hint,
                 joint_verified=joint_verified,
+                mediapipe_enabled=hand_gate is not None,
+                mediapipe_strict=strict_mp,
+                mediapipe_reason=mp_reason,
+                validation_status=validation_status,
+                hand_box=norm_box,
+                hand_landmarks=norm_landmarks,
                 hand_status=hand_status,
                 angle=servo.current_angle if servo is not None else None,
                 frames_processed=frames,
