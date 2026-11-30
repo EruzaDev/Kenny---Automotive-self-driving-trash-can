@@ -18,18 +18,80 @@ Usage:
 """
 import argparse
 from collections import deque
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import math
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrlRequest, urlopen
 
 import numpy as np
 from PIL import Image
+
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import pi5_find_components
+except Exception:
+    pi5_find_components = None
+
+HARDWARE_HINT_MAP = {
+    "lidar": "LDR",
+    "rplidar": "LDR",
+    "left esp32": "LMC",
+    "left_esp32": "LMC",
+    "left wheel": "LMC",
+    "right esp32": "RMC",
+    "right_esp32": "RMC",
+    "right wheel": "RMC",
+    "esp32": "ESP",
+    "microcontroller": "MCU",
+    "mcu": "MCU",
+    "arduino": "ARD",
+    "stm32": "STM",
+    "imu": "IMU",
+    "camera": "CAM",
+    "depth": "DEP",
+    "ultrasonic": "USR",
+    "motor": "MTR",
+    "motors": "MTR",
+    "encoder": "ENC",
+    "encoders": "ENC",
+    "servo": "SRV",
+    "gesture servo": "SRV",
+    "serial": "SER",
+    "i2c": "I2C",
+}
+
+
+def hardware_three_letter_hint(name):
+    key = str(name or "").strip().lower().replace("_", " ").replace("-", " ")
+    if key in HARDWARE_HINT_MAP:
+        return HARDWARE_HINT_MAP[key]
+    if "lidar" in key:
+        return "LDR"
+    if "left" in key and any(tok in key for tok in ("esp", "wheel", "motor")):
+        return "LMC"
+    if "right" in key and any(tok in key for tok in ("esp", "wheel", "motor")):
+        return "RMC"
+    if "esp" in key:
+        return "ESP"
+    if "imu" in key:
+        return "IMU"
+    if "cam" in key or "rgb" in key:
+        return "CAM"
+    if "arduino" in key:
+        return "ARD"
+    if "servo" in key or "gesture" in key:
+        return "SRV"
+    letters = "".join(ch for ch in key.upper() if ch.isalnum())
+    return (letters + "HWD")[:3]
 
 
 # ============================================================================
@@ -707,6 +769,15 @@ class KennyRenderBridge:
         self.prev_navigating = False
         self.initial_goal_dist = 0.0
         self.last_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        self.last_hw_probe_at = 0.0
+        self.cached_hw_health = {
+            "missingSensors": [],
+            "sensorHealth": {},
+            "hardwareFault": None,
+        }
+        self.last_recovery = None
+        self.last_autofix_sig = ""
+        self.last_autofix_at = 0.0
 
     def _save_local_cache(self, floorplan, png_bytes=None, live_meta=None):
         try:
@@ -883,6 +954,151 @@ class KennyRenderBridge:
                 except Exception as exc:
                     print(f"[render-sync] cached map push failed: {exc}", flush=True)
 
+    def _probe_hardware_health(self, dbg=None, force=False):
+        now = time.monotonic()
+        if not force and (now - self.last_hw_probe_at) < 6.0:
+            return dict(self.cached_hw_health)
+
+        missing = []
+        health = {}
+
+        if pi5_find_components is not None:
+            try:
+                lidar, left, right, disc_missing = pi5_find_components.discover()
+                health["LiDAR"] = bool(lidar)
+                health["Left ESP32"] = bool(left)
+                health["Right ESP32"] = bool(right)
+                for item in disc_missing:
+                    if item not in missing:
+                        missing.append(item)
+            except Exception as exc:
+                health["Serial"] = f"error: {exc}"
+                missing.append("Serial")
+
+        imu_present = Path("/dev/i2c-1").exists()
+        health["IMU"] = imu_present
+        if not imu_present:
+            missing.append("IMU")
+
+        if isinstance(dbg, dict):
+            err_lower = str(dbg.get("error") or "").lower()
+            if "no lidar" in err_lower or "lidar" in err_lower and "missing" in err_lower:
+                health["LiDAR"] = False
+                if "LiDAR" not in missing:
+                    missing.append("LiDAR")
+
+        fault = None
+        if missing:
+            codes = [hardware_three_letter_hint(m) for m in missing]
+            fault = f"Missing {', '.join(codes)} ({', '.join(missing)})"
+        elif self.last_recovery and self.last_recovery.get("status") != "fixed":
+            self.last_recovery = {
+                "status": "fixed",
+                "target": [],
+                "codes": [],
+                "message": "All sensors & controllers online",
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            }
+
+        result = {
+            "missingSensors": missing,
+            "sensorHealth": health,
+            "hardwareFault": fault,
+        }
+        self.cached_hw_health = result
+        self.last_hw_probe_at = now
+        return dict(result)
+
+    def _trigger_agy_autofix(self, missing_items, missing_codes):
+        missing_label = ", ".join(missing_items) if missing_items else "Hardware"
+        codes_label = ", ".join(missing_codes) if missing_codes else "HWD"
+        sig = "|".join(sorted(missing_codes or missing_items))
+        now = time.monotonic()
+        if sig == self.last_autofix_sig and (now - self.last_autofix_at) < 60.0:
+            return True, f"Auto-fix already running for missing {codes_label}"
+
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        prompt = (
+            f"Fix missing {missing_label} ({codes_label}) on Kenny Pi 5. "
+            f"Automated component discovery via scripts/pi5_find_components.py ran and "
+            f"the following hardware is still missing: {missing_label}. "
+            f"Check USB/serial ports (/dev/serial/by-path, lsusb, dmesg), I2C (/dev/i2c-1), "
+            f"and logs in {repo_root}/artifacts/pi5/web-drive-logs/, "
+            f"diagnose why {missing_label} is missing, and fix it so Kenny comes back online."
+        )
+
+        # 1. If running inside an active Antigravity language-server session, create a conversation directly.
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if ls_addr and csrf:
+            try:
+                body = {
+                    "title": f"Auto-fix missing {codes_label}",
+                    "prompt": [{"text": prompt}],
+                }
+                project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+                if project_id:
+                    body["projectId"] = project_id
+                _http_json(
+                    f"http://{ls_addr}/product.v1.ConversationService/CreateConversation",
+                    method="POST",
+                    payload=body,
+                    headers={
+                        "Connect-Protocol-Version": "1",
+                        "x-antigravity-csrf-token": csrf,
+                    },
+                    timeout=6.0,
+                )
+                self.last_autofix_sig = sig
+                self.last_autofix_at = now
+                print(f"[render-sync] Opened Antigravity conversation to fix missing {missing_label}", flush=True)
+                return True, f"Opened Antigravity prompt to fix missing {codes_label}"
+            except Exception as exc:
+                print(f"[render-sync] ConversationService call failed, falling back to agy CLI: {exc}", flush=True)
+
+        # 2. Launch `agy` CLI detached in auto mode to open a new session and execute the fix prompt.
+        agy_bin = (
+            os.environ.get("KENNY_AGY_BIN", "").strip()
+            or shutil.which("agy")
+            or "/home/kenny/.local/bin/agy"
+        )
+        if not Path(agy_bin).is_file():
+            return False, f"agy CLI not found at {agy_bin} to auto-fix missing {codes_label}"
+
+        log_dir = Path(repo_root) / "artifacts" / "pi5" / "web-drive-logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "agy_autofix.log"
+        cmd_args = [
+            agy_bin,
+            "--mode",
+            "auto",
+            "--dangerously-skip-permissions",
+            "-p",
+            prompt,
+        ]
+        try:
+            log_file = open(log_path, "ab")
+            log_file.write(
+                f"\n=== [{datetime.now(timezone.utc).isoformat()}] Auto-fix missing {missing_label} ({codes_label}) ===\n".encode("utf-8")
+            )
+            log_file.flush()
+            subprocess.Popen(
+                cmd_args,
+                cwd="/home/kenny",
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+            log_file.close()
+            self.last_autofix_sig = sig
+            self.last_autofix_at = now
+            print(f"[render-sync] Launched agy auto-fix for missing {missing_label} (log: {log_path})", flush=True)
+            return True, f"Still missing {codes_label} — opened Antigravity prompt to fix"
+        except Exception as exc:
+            return False, f"Failed to launch agy auto-fix for {codes_label}: {exc}"
+
     def _execute_command(self, cmd):
         cmd_id = cmd.get("id")
         if not cmd_id or cmd_id in self.handled_commands:
@@ -894,6 +1110,7 @@ class KennyRenderBridge:
         ctype = cmd.get("type")
         ok = True
         msg = ""
+        recovery_status = None
         try:
             if ctype == "goal":
                 x = float(cmd["x"])
@@ -933,6 +1150,45 @@ class KennyRenderBridge:
                 self._local_post("/api/stop", {"keep_roaming": False})
                 msg = "Emergency stop — drive bridge disarmed"
                 print(f"[render-sync] Executing cancel/stop", flush=True)
+            elif ctype == "find_hardware":
+                requested_missing = [str(x).strip() for x in (cmd.get("missing") or []) if str(x).strip()]
+                requested_codes = [str(x).strip().upper() for x in (cmd.get("codes") or []) if str(x).strip()]
+                print(
+                    f"[render-sync] Executing find_hardware (requested={requested_codes or requested_missing})",
+                    flush=True,
+                )
+                hw = self._probe_hardware_health(force=True)
+                still_missing = list(hw.get("missingSensors") or [])
+                if still_missing:
+                    # Brief pause & second probe in case USB hub / serial ports are re-enumerating
+                    time.sleep(1.5)
+                    hw = self._probe_hardware_health(force=True)
+                    still_missing = list(hw.get("missingSensors") or [])
+
+                if not still_missing:
+                    recovery_status = "fixed"
+                    msg = "All missing sensors & controllers found on Pi5"
+                    self.last_recovery = {
+                        "status": "fixed",
+                        "target": [],
+                        "codes": [],
+                        "message": msg,
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                    print(f"[render-sync] find_hardware -> {msg}", flush=True)
+                else:
+                    still_codes = [hardware_three_letter_hint(m) for m in still_missing]
+                    launched, launch_msg = self._trigger_agy_autofix(still_missing, still_codes)
+                    recovery_status = "autofix_triggered" if launched else "error"
+                    ok = launched
+                    msg = launch_msg
+                    self.last_recovery = {
+                        "status": recovery_status,
+                        "target": still_missing,
+                        "codes": still_codes,
+                        "message": msg,
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    }
             else:
                 ok = False
                 msg = f"Unknown command type: {ctype}"
@@ -950,11 +1206,14 @@ class KennyRenderBridge:
             msg = str(exc)
             print(f"[render-sync] Command {ctype} failed: {msg}", flush=True)
 
+        ack_payload = {"ok": ok, "message": msg}
+        if recovery_status:
+            ack_payload["recoveryStatus"] = recovery_status
         try:
             _http_json(
                 f"{self.render_api}/robot/commands/{cmd_id}/ack",
                 method="POST",
-                payload={"ok": ok, "message": msg},
+                payload=ack_payload,
                 headers=self._render_headers(),
                 timeout=8.0,
             )
@@ -972,6 +1231,7 @@ class KennyRenderBridge:
             pose = self.last_pose
 
         self._maybe_sync_map(dbg, pose)
+        hw_health = self._probe_hardware_health(dbg=dbg)
 
         if dbg is None:
             # Local debugger / hardware stack still starting or recovering:
@@ -981,13 +1241,18 @@ class KennyRenderBridge:
                 "armed": False,
                 "navigating": False,
                 "navState": "WAITING_HARDWARE",
-                "navDetail": "Searching for robot components (LiDAR / wheels)...",
+                "navDetail": hw_health.get("hardwareFault") or "Searching for robot components (LiDAR / wheels)...",
+                "missingSensors": hw_health.get("missingSensors", []),
+                "sensorHealth": hw_health.get("sensorHealth", {}),
+                "hardwareFault": hw_health.get("hardwareFault"),
                 "status": "idle",
                 "pose": pose,
                 "plannedPath": [],
                 "remainingMeters": 0.0,
                 "progress": 0.0,
             }
+            if self.last_recovery is not None:
+                payload["hardwareRecovery"] = self.last_recovery
             reply = _http_json(
                 f"{self.render_api}/robot/state",
                 method="POST",
@@ -997,6 +1262,8 @@ class KennyRenderBridge:
             )
             if reply.get("needsMap"):
                 self._maybe_sync_map(None, pose, force=True)
+            for cmd in reply.get("commands") or []:
+                self._execute_command(cmd)
             return reply
 
         navigating = bool(dbg.get("navigating"))
@@ -1045,12 +1312,17 @@ class KennyRenderBridge:
             "roamGoal": roam_goal,
             "navState": str(dbg.get("nav_state") or "IDLE"),
             "navDetail": err_text,
+            "missingSensors": hw_health.get("missingSensors", []),
+            "sensorHealth": hw_health.get("sensorHealth", {}),
+            "hardwareFault": hw_health.get("hardwareFault"),
             "status": status,
             "pose": pose,
             "plannedPath": planned_path,
             "remainingMeters": round(dist_m, 2),
             "progress": round(progress, 3),
         }
+        if self.last_recovery is not None:
+            payload["hardwareRecovery"] = self.last_recovery
 
         reply = _http_json(
             f"{self.render_api}/robot/state",
