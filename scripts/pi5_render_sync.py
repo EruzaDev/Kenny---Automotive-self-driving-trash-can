@@ -523,6 +523,134 @@ def find_latest_saved_yaml(artifacts_dir=DEFAULT_ARTIFACTS_DIR):
     return candidates[0][1]
 
 
+class CumulativeWorldMap:
+    """Persistent world-aligned occupancy map that preserves all previously known areas.
+
+    Grid convention matches ROS / pi5_web_debugger (row 0 = North / +Y):
+      245 = known free space
+       20 = known wall / obstacle
+      120 = unknown
+    """
+
+    def __init__(self, npz_path):
+        self.npz_path = Path(npz_path)
+        self.grid = None  # 2D uint8 (H, W)
+        self.res = 0.05
+        self.ox = 0.0
+        self.oy = 0.0
+        self._load()
+
+    def _load(self):
+        if not self.npz_path.is_file():
+            return
+        try:
+            data = np.load(self.npz_path)
+            grid = data["grid"]
+            if grid.ndim == 2 and grid.size > 0:
+                self.grid = grid.astype(np.uint8)
+                self.res = float(data["res"])
+                self.ox = float(data["ox"])
+                self.oy = float(data["oy"])
+                print(
+                    f"[render-sync] Loaded persistent world map ({self.grid.shape[1]}x{self.grid.shape[0]} @ {self.res}m)",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[render-sync] Could not load cumulative map: {exc}", flush=True)
+
+    def save(self):
+        if self.grid is None:
+            return
+        try:
+            self.npz_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.npz_path.with_name(self.npz_path.stem + ".tmp.npz")
+            np.savez_compressed(tmp, grid=self.grid, res=self.res, ox=self.ox, oy=self.oy)
+            tmp.replace(self.npz_path)
+        except OSError as exc:
+            print(f"[render-sync] Failed to save cumulative map: {exc}", flush=True)
+
+    def meta(self):
+        if self.grid is None:
+            return None
+        h, w = self.grid.shape
+        return {
+            "width": int(w),
+            "height": int(h),
+            "resolution": float(self.res),
+            "origin_x": float(self.ox),
+            "origin_y": float(self.oy),
+        }
+
+    def merge(self, gray, meta):
+        """Merge a new OccupancyGrid image into the persistent world map.
+
+        Previously known free/wall cells are preserved so transient LiDAR
+        occlusions or ray flicker never erase already-mapped rooms.
+        Returns (new_free_cells, new_occ_cells).
+        """
+        res = float(meta.get("resolution", 0.05))
+        iox = float(meta.get("origin_x", 0.0))
+        ioy = float(meta.get("origin_y", 0.0))
+        ih, iw = gray.shape
+
+        inc_free = gray >= 230
+        inc_occ = gray <= 80
+
+        if self.grid is None or abs(res - self.res) > 1e-4:
+            self.res = res
+            self.ox = iox
+            self.oy = ioy
+            self.grid = np.full((ih, iw), 120, dtype=np.uint8)
+            self.grid[inc_free] = 245
+            self.grid[inc_occ] = 20
+            return int(inc_free.sum()), int(inc_occ.sum())
+
+        # Align both grids on a shared world cell lattice (South-up index -> North-up row)
+        ch, cw = self.grid.shape
+        c_x0 = int(round(self.ox / self.res))
+        c_y0 = int(round(self.oy / self.res))
+        c_x1 = c_x0 + cw
+        c_y1 = c_y0 + ch
+
+        i_x0 = int(round(iox / self.res))
+        i_y0 = int(round(ioy / self.res))
+        i_x1 = i_x0 + iw
+        i_y1 = i_y0 + ih
+
+        u_x0 = min(c_x0, i_x0)
+        u_y0 = min(c_y0, i_y0)
+        u_x1 = max(c_x1, i_x1)
+        u_y1 = max(c_y1, i_y1)
+        uw = u_x1 - u_x0
+        uh = u_y1 - u_y0
+
+        # Safety cap: avoid runaway grid from corrupted TF/origin spikes (> 80m x 80m)
+        if uw > 1600 or uh > 1600:
+            return 0, 0
+
+        if uw != cw or uh != ch or u_x0 != c_x0 or u_y0 != c_y0:
+            new_grid = np.full((uh, uw), 120, dtype=np.uint8)
+            # In North-up arrays, y_top = u_y1, so south-up [c_y0..c_y1] sits at rows [u_y1 - c_y1 .. u_y1 - c_y0]
+            r0 = u_y1 - c_y1
+            c0 = c_x0 - u_x0
+            new_grid[r0 : r0 + ch, c0 : c0 + cw] = self.grid
+            self.grid = new_grid
+            self.ox = u_x0 * self.res
+            self.oy = u_y0 * self.res
+
+        ir0 = u_y1 - i_y1
+        ic0 = i_x0 - u_x0
+        target = self.grid[ir0 : ir0 + ih, ic0 : ic0 + iw]
+
+        unknown_mask = target == 120
+        add_free = unknown_mask & inc_free
+        add_occ = unknown_mask & inc_occ
+        target[add_free] = 245
+        target[add_occ] = 20
+
+        return int(add_free.sum()), int(add_occ.sum())
+
+
 class KennyRenderBridge:
     def __init__(
         self,
@@ -546,6 +674,7 @@ class KennyRenderBridge:
         self.fallback_map_yaml = Path(fallback_map_yaml) if fallback_map_yaml else None
         self.cache_dir = Path(cache_dir)
         self.cache_json = self.cache_dir / "cached-room-map.json"
+        self.world_map = CumulativeWorldMap(self.cache_dir / "cumulative-map.npz")
         self.robot_name = robot_name
         self.poll_period = 1.0 / max(0.5, float(poll_hz))
         self.map_sync_interval = max(1.0, float(map_sync_interval))
@@ -553,6 +682,9 @@ class KennyRenderBridge:
         self.local_token = ""
         self.last_map_hash = None
         self.last_map_sync = 0.0
+        self.last_map_push = 0.0
+        self.cells_since_push = 0
+        self.live_map_pushed = False
         self.last_uploaded_floorplan = None
         self.cached_map_pushed = False
         self.handled_commands = set()
@@ -677,16 +809,38 @@ class KennyRenderBridge:
                 digest = hashlib.sha1(png_bytes).hexdigest()
                 if force or digest != self.last_map_hash:
                     gray = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("L"), dtype=np.uint8)
-                    floorplan = vectorize_room_map(
-                        gray,
-                        live_meta,
-                        map_name="Kenny_Live_SLAM_Room",
-                        robot_pose=pose,
-                    )
-                    self._save_local_cache(floorplan, png_bytes=png_bytes, live_meta=live_meta)
-                    self._push_floorplan(floorplan, label="live SLAM room map")
+                    new_free, new_occ = self.world_map.merge(gray, live_meta)
+                    self.cells_since_push += new_free
                     self.last_map_hash = digest
                     self.last_map_sync = now
+
+                    # Only re-vectorize & push to Render when genuinely new area is
+                    # discovered (prevents random flickering while stationary or
+                    # revisiting already-mapped space).
+                    since_push = now - self.last_map_push
+                    should_push = (
+                        force
+                        or not self.live_map_pushed
+                        or self.cells_since_push >= 120  # >= ~0.30 m^2 new floor
+                        or (self.cells_since_push >= 40 and since_push >= 15.0)
+                    )
+                    if should_push and self.world_map.grid is not None:
+                        c_meta = self.world_map.meta()
+                        floorplan = vectorize_room_map(
+                            self.world_map.grid,
+                            c_meta,
+                            map_name="Kenny_Persistent_Room_Map",
+                            robot_pose=pose,
+                        )
+                        self.world_map.save()
+                        self._save_local_cache(floorplan, png_bytes=png_bytes, live_meta=c_meta)
+                        self._push_floorplan(
+                            floorplan,
+                            label=f"persistent room map (+{self.cells_since_push} new cells)",
+                        )
+                        self.cells_since_push = 0
+                        self.last_map_push = now
+                        self.live_map_pushed = True
                     return
                 self.last_map_sync = now
                 return
@@ -700,6 +854,7 @@ class KennyRenderBridge:
                 try:
                     self._push_floorplan(cached, label="cached room map")
                     self.last_map_sync = now
+                    self.last_map_push = now
                 except Exception as exc:
                     print(f"[render-sync] cached map push failed: {exc}", flush=True)
 
@@ -720,11 +875,18 @@ class KennyRenderBridge:
                 y = float(cmd["y"])
                 yaw = float(cmd.get("yaw", 0.0))
                 label = cmd.get("label", "App Goal")
+                # If already armed/navigating, stop cleanly first so re-targeting works mid-trip
+                if self.prev_navigating:
+                    self._local_post("/api/stop", {})
+                    time.sleep(0.2)
                 self._local_post("/api/goal", {"x": x, "y": y, "yaw": yaw, "source": "render_app"})
                 self._local_post("/api/goal/go", {"seconds": 45.0})
                 msg = f"Navigating to {label} ({x:.2f}m, {y:.2f}m)"
                 print(f"[render-sync] Executing goal -> {msg}", flush=True)
             elif ctype == "return_to_base":
+                if self.prev_navigating:
+                    self._local_post("/api/stop", {})
+                    time.sleep(0.2)
                 self._local_post("/api/return-to-base", {"seconds": 50.0})
                 msg = "Returning to Base Dock (0.00, 0.00)"
                 print(f"[render-sync] Executing return_to_base", flush=True)
