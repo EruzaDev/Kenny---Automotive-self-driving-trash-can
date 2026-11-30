@@ -1,0 +1,17 @@
+[Unit]
+Description=Kenny autonomous navigation backend (SLAM, Collision Monitor, Guarded Drive Bridge, Web Debugger)
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/kenny
+Environment=KENNY_SERVICE_USER=@USER@
+Environment=ROS_DOMAIN_ID=0
+ExecStart=/bin/bash @REPO@/scripts/pi5_autonomous_supervisor.bash
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

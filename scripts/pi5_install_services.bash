@@ -9,11 +9,13 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 user=${SUDO_USER:-}
 enable=0
+autonomous=0
 while (( $# )); do
     case "$1" in
         --enable) enable=1; shift ;;
+        --autonomous) autonomous=1; shift ;;
         --user) user=${2:?--user needs a name}; shift 2 ;;
-        *) printf 'Usage: sudo bash %s [--enable] [--user NAME]\n' "$0" >&2; exit 2 ;;
+        *) printf 'Usage: sudo bash %s [--autonomous] [--enable] [--user NAME]\n' "$0" >&2; exit 2 ;;
     esac
 done
 if (( EUID != 0 )); then
@@ -32,16 +34,21 @@ if [[ ! -e /etc/default/kenny ]]; then
 else
     printf 'Keeping existing /etc/default/kenny.\n'
 fi
-for unit in kenny-sensors.service kenny-web-debugger.service; do
+if (( autonomous )); then
+    units=(kenny-autonomous.service kenny-render-sync.service)
+else
+    units=(kenny-sensors.service kenny-web-debugger.service)
+fi
+for unit in "${units[@]}"; do
     sed -e "s|@REPO@|$repo|g" -e "s|@USER@|$user|g" \
         "$repo/configs/systemd/$unit" > "/etc/systemd/system/$unit"
     chmod 0644 "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
 if (( enable )); then
-    systemctl enable --now kenny-sensors.service kenny-web-debugger.service
-    systemctl --no-pager status kenny-sensors.service kenny-web-debugger.service || true
+    systemctl enable --now "${units[@]}"
+    systemctl --no-pager status "${units[@]}" || true
 else
-    printf 'Installed. Start now:   sudo systemctl start kenny-sensors kenny-web-debugger\n'
-    printf 'Start on every boot:    sudo systemctl enable kenny-sensors kenny-web-debugger\n'
+    printf 'Installed. Start now:   sudo systemctl start %s\n' "${units[*]}"
+    printf 'Start on every boot:    sudo systemctl enable %s\n' "${units[*]}"
 fi

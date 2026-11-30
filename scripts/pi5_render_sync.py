@@ -499,6 +499,30 @@ def _http_bytes(url, timeout=6.0):
         return resp.read()
 
 
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[1] / "artifacts" / "pi5" / "render-map-cache"
+DEFAULT_ARTIFACTS_DIR = Path(__file__).resolve().parents[1] / "artifacts" / "pi5"
+
+
+def find_latest_saved_yaml(artifacts_dir=DEFAULT_ARTIFACTS_DIR):
+    """Find the most recently modified ROS saved map YAML under artifacts/pi5."""
+    candidates = []
+    if not artifacts_dir.is_dir():
+        return None
+    for path in artifacts_dir.rglob("*.yaml"):
+        if path.name in ("nav2-params.yaml",):
+            continue
+        try:
+            text = path.read_text(errors="ignore")
+            if "image:" in text and "resolution:" in text:
+                candidates.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 class KennyRenderBridge:
     def __init__(
         self,
@@ -507,6 +531,7 @@ class KennyRenderBridge:
         debugger_url="http://127.0.0.1:8765",
         api_token="",
         fallback_map_yaml=None,
+        cache_dir=DEFAULT_CACHE_DIR,
         robot_name="Kenny-01",
         poll_hz=4.0,
         map_sync_interval=3.0,
@@ -519,6 +544,8 @@ class KennyRenderBridge:
         self.debugger_url = debugger_url.rstrip("/")
         self.api_token = api_token.strip()
         self.fallback_map_yaml = Path(fallback_map_yaml) if fallback_map_yaml else None
+        self.cache_dir = Path(cache_dir)
+        self.cache_json = self.cache_dir / "cached-room-map.json"
         self.robot_name = robot_name
         self.poll_period = 1.0 / max(0.5, float(poll_hz))
         self.map_sync_interval = max(1.0, float(map_sync_interval))
@@ -526,9 +553,80 @@ class KennyRenderBridge:
         self.local_token = ""
         self.last_map_hash = None
         self.last_map_sync = 0.0
+        self.last_uploaded_floorplan = None
+        self.cached_map_pushed = False
         self.handled_commands = set()
         self.prev_navigating = False
         self.initial_goal_dist = 0.0
+        self.last_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+    def _save_local_cache(self, floorplan, png_bytes=None, live_meta=None):
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_json.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(floorplan, indent=2), encoding="utf-8")
+            tmp.replace(self.cache_json)
+            if png_bytes and live_meta:
+                png_path = self.cache_dir / "cached-live-map.png"
+                png_path.write_bytes(png_bytes)
+                yaml_path = self.cache_dir / "cached-live-map.yaml"
+                yaml_path.write_text(
+                    f"image: cached-live-map.png\n"
+                    f"mode: trinary\n"
+                    f"resolution: {float(live_meta.get('resolution', 0.05)):.4f}\n"
+                    f"origin: [{float(live_meta.get('origin_x', 0.0)):.4f}, {float(live_meta.get('origin_y', 0.0)):.4f}, 0]\n"
+                    f"negate: 0\n"
+                    f"occupied_thresh: 0.65\n"
+                    f"free_thresh: 0.196\n",
+                    encoding="utf-8",
+                )
+        except OSError as exc:
+            print(f"[render-sync] local cache write failed: {exc}", flush=True)
+
+    def _load_or_build_cached_floorplan(self, pose=None):
+        if self.last_uploaded_floorplan is not None:
+            return self.last_uploaded_floorplan
+        if self.cache_json.is_file():
+            try:
+                data = json.loads(self.cache_json.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("widthMeters") and data.get("heightMeters"):
+                    self.last_uploaded_floorplan = data
+                    return data
+            except Exception as exc:
+                print(f"[render-sync] cached JSON unreadable: {exc}", flush=True)
+
+        yaml_path = self.fallback_map_yaml
+        if yaml_path is None or not yaml_path.is_file():
+            yaml_path = find_latest_saved_yaml()
+        if yaml_path and yaml_path.is_file():
+            try:
+                gray, meta = load_yaml_map(yaml_path)
+                fp = vectorize_room_map(gray, meta, map_name=yaml_path.name, robot_pose=pose)
+                self._save_local_cache(fp)
+                self.last_uploaded_floorplan = fp
+                return fp
+            except Exception as exc:
+                print(f"[render-sync] fallback YAML load failed ({yaml_path}): {exc}", flush=True)
+        return None
+
+    def _push_floorplan(self, floorplan, label="room map"):
+        reply = _http_json(
+            f"{self.render_api}/robot/map",
+            method="POST",
+            payload=floorplan,
+            headers=self._render_headers(),
+            timeout=15.0,
+        )
+        self.last_uploaded_floorplan = floorplan
+        self.cached_map_pushed = True
+        print(
+            f"[render-sync] Synced & autosaved {label} ({floorplan['name']}): "
+            f"{len(floorplan.get('rooms', []))} room(s), "
+            f"{len(floorplan.get('wallSegments', []))} walls, "
+            f"{len(floorplan.get('obstacles', []))} obstacles",
+            flush=True,
+        )
+        return reply
 
     def _render_headers(self):
         hdrs = {"Accept": "application/json"}
@@ -563,33 +661,21 @@ class KennyRenderBridge:
     def sync_map_from_yaml(self, yaml_path, pose=None):
         gray, meta = load_yaml_map(yaml_path)
         floorplan = vectorize_room_map(gray, meta, map_name=Path(yaml_path).name, robot_pose=pose)
-        reply = _http_json(
-            f"{self.render_api}/robot/map",
-            method="POST",
-            payload=floorplan,
-            headers=self._render_headers(),
-            timeout=12.0,
-        )
-        print(
-            f"[render-sync] Synced saved room map {floorplan['name']}: "
-            f"{len(floorplan['rooms'])} room(s), {len(floorplan['wallSegments'])} walls, "
-            f"{len(floorplan['obstacles'])} obstacles",
-            flush=True,
-        )
-        return reply
+        self._save_local_cache(floorplan)
+        return self._push_floorplan(floorplan, label="saved room map")
 
-    def _maybe_sync_map(self, dbg_state, pose):
+    def _maybe_sync_map(self, dbg_state, pose, force=False):
         now = time.monotonic()
-        if now - self.last_map_sync < self.map_sync_interval:
+        if not force and now - self.last_map_sync < self.map_sync_interval:
             return
-        streams = dbg_state.get("streams") or {}
+        streams = (dbg_state or {}).get("streams") or {}
         live_meta = streams.get("live_map")
 
         if live_meta and live_meta.get("width") and live_meta.get("height"):
             try:
                 png_bytes = _http_bytes(f"{self.debugger_url}/api/live-map.png", timeout=3.0)
                 digest = hashlib.sha1(png_bytes).hexdigest()
-                if digest != self.last_map_hash:
+                if force or digest != self.last_map_hash:
                     gray = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("L"), dtype=np.uint8)
                     floorplan = vectorize_room_map(
                         gray,
@@ -597,34 +683,25 @@ class KennyRenderBridge:
                         map_name="Kenny_Live_SLAM_Room",
                         robot_pose=pose,
                     )
-                    _http_json(
-                        f"{self.render_api}/robot/map",
-                        method="POST",
-                        payload=floorplan,
-                        headers=self._render_headers(),
-                        timeout=12.0,
-                    )
+                    self._save_local_cache(floorplan, png_bytes=png_bytes, live_meta=live_meta)
+                    self._push_floorplan(floorplan, label="live SLAM room map")
                     self.last_map_hash = digest
                     self.last_map_sync = now
-                    print(
-                        f"[render-sync] Synced live room map: {len(floorplan['rooms'])} room(s), "
-                        f"{len(floorplan['wallSegments'])} walls, {len(floorplan['obstacles'])} obstacles",
-                        flush=True,
-                    )
                     return
                 self.last_map_sync = now
                 return
             except Exception as exc:
                 print(f"[render-sync] live map fetch/sync skipped: {exc}", flush=True)
 
-        # Fallback: sync saved map once if no live SLAM map yet
-        if self.fallback_map_yaml and self.fallback_map_yaml.is_file() and self.last_map_hash is None:
-            try:
-                self.sync_map_from_yaml(self.fallback_map_yaml, pose=pose)
-                self.last_map_hash = f"yaml:{self.fallback_map_yaml}"
-                self.last_map_sync = now
-            except Exception as exc:
-                print(f"[render-sync] fallback map sync failed: {exc}", flush=True)
+        # Fallback: stream locally cached / latest saved room map to Render
+        if force or not self.cached_map_pushed:
+            cached = self._load_or_build_cached_floorplan(pose=pose)
+            if cached is not None:
+                try:
+                    self._push_floorplan(cached, label="cached room map")
+                    self.last_map_sync = now
+                except Exception as exc:
+                    print(f"[render-sync] cached map push failed: {exc}", flush=True)
 
     def _execute_command(self, cmd):
         cmd_id = cmd.get("id")
@@ -684,11 +761,42 @@ class KennyRenderBridge:
             print(f"[render-sync] Failed to ack command {cmd_id}: {exc}", flush=True)
 
     def step_once(self):
-        dbg = _http_json(f"{self.debugger_url}/api/state", timeout=2.5)
-        self.local_token = dbg.get("token", self.local_token)
-        pose = self._extract_pose(dbg)
+        dbg = None
+        try:
+            dbg = _http_json(f"{self.debugger_url}/api/state", timeout=2.5)
+            self.local_token = dbg.get("token", self.local_token)
+            pose = self._extract_pose(dbg)
+            self.last_pose = pose
+        except (URLError, HTTPError, OSError, TimeoutError, ValueError):
+            pose = self.last_pose
 
         self._maybe_sync_map(dbg, pose)
+
+        if dbg is None:
+            # Local debugger / hardware stack still starting or recovering:
+            # keep cached map streamed and report standby status to Render.
+            payload = {
+                "robotName": self.robot_name,
+                "armed": False,
+                "navigating": False,
+                "navState": "WAITING_HARDWARE",
+                "navDetail": "Searching for robot components (LiDAR / wheels)...",
+                "status": "idle",
+                "pose": pose,
+                "plannedPath": [],
+                "remainingMeters": 0.0,
+                "progress": 0.0,
+            }
+            reply = _http_json(
+                f"{self.render_api}/robot/state",
+                method="POST",
+                payload=payload,
+                headers=self._render_headers(),
+                timeout=10.0,
+            )
+            if reply.get("needsMap"):
+                self._maybe_sync_map(None, pose, force=True)
+            return reply
 
         navigating = bool(dbg.get("navigating"))
         nav_info = dbg.get("nav_info") or {}
@@ -736,8 +844,10 @@ class KennyRenderBridge:
             method="POST",
             payload=payload,
             headers=self._render_headers(),
-            timeout=8.0,
+            timeout=10.0,
         )
+        if reply.get("needsMap"):
+            self._maybe_sync_map(dbg, pose, force=True)
         for cmd in reply.get("commands") or []:
             self._execute_command(cmd)
         return reply

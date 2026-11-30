@@ -1,0 +1,17 @@
+[Unit]
+Description=Kenny Render Cloud Sync & Room Map Cache Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+EnvironmentFile=-/etc/default/kenny
+Environment=KENNY_RENDER_URL=https://kenny-new-api.onrender.com
+ExecStart=/usr/bin/python3 -u @REPO@/scripts/pi5_render_sync.py --debugger-url http://127.0.0.1:8765
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
