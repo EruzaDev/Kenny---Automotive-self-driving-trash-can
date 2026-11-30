@@ -5,23 +5,28 @@
 #   3. Guarded drive bridge (pi5_nav2_drive.py; --drive required for powered drive)
 #   4. Read-only provisional IMU + wheel/IMU candidate EKF (when /dev/i2c-1 is present)
 #   5. Local-only Web Debugger at http://127.0.0.1:8765/
+#   6. MediaPipe + YOLO Hand-Gesture Lid Controller (scripts/pi5_gesture_servo.py -> Arduino Uno)
 #
 # Usage:
-#   bash scripts/pi5_launch_web_drive.bash           # monitor-only (no motor power)
-#   bash scripts/pi5_launch_web_drive.bash --drive   # supervised floor test
+#   bash scripts/pi5_launch_web_drive.bash               # monitor-only (no motor power)
+#   bash scripts/pi5_launch_web_drive.bash --drive       # supervised floor test
+#   bash scripts/pi5_launch_web_drive.bash --no-gesture  # disable MediaPipe + YOLO lid controller
 #
-# Override USB paths via KENNY_LIDAR_PATH, KENNY_LEFT_WHEEL_PATH, KENNY_RIGHT_WHEEL_PATH.
+# Override USB paths via KENNY_LIDAR_PATH, KENNY_LEFT_WHEEL_PATH, KENNY_RIGHT_WHEEL_PATH, KENNY_ARDUINO_PATH.
+# Override KENNY-YOLO repo path via KENNY_YOLO_DIR (default: /home/kenny/Projects/KENNY-YOLO).
 # Press Ctrl+C to stop all containers cleanly.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 drive_flag=()
 open_browser=1
+enable_gesture=1
 while (( $# )); do
     case "$1" in
-        --drive) drive_flag=(--drive --startup-pwm 190); shift ;;
+        --drive) drive_flag=(--drive --startup-pwm 255); shift ;;
         --no-browser) open_browser=0; shift ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        --no-gesture) enable_gesture=0; shift ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -31,8 +36,8 @@ if (( EUID == 0 )); then
     exit 1
 fi
 
-lidar=${KENNY_LIDAR_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2.3:1.0-port0}
-left=${KENNY_LEFT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1:1.0-port0}
+lidar=${KENNY_LIDAR_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1.4:1.0-port0}
+left=${KENNY_LEFT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.1-usb-0:2:1.0-port0}
 right=${KENNY_RIGHT_WHEEL_PATH:-/dev/serial/by-path/platform-xhci-hcd.0-usb-0:2:1.0-port0}
 
 for label_path in "LiDAR:$lidar" "Left ESP32:$left" "Right ESP32:$right"; do
@@ -76,7 +81,7 @@ start() {
 start mapping bash "$repo/scripts/pi5_ros2_container.bash" --camera --lidar "$lidar" \
     ros2 launch scripts/pi5_web_mapping.launch.py \
     laser_x:=0 laser_y:=0 laser_z:=0.27 \
-    laser_roll:=0 laser_pitch:=0 laser_yaw:=0
+    laser_roll:=0 laser_pitch:=0 laser_yaw:=3.14159265
 
 sleep 2
 
@@ -117,6 +122,42 @@ fi
 
 start web_debugger bash "$repo/scripts/pi5_ros2_container.bash" \
     python3 scripts/pi5_web_debugger.py
+
+yolo_dir=${KENNY_YOLO_DIR:-/home/kenny/Projects/KENNY-YOLO}
+if (( enable_gesture )); then
+    if [[ -x "$yolo_dir/.venv/bin/python" ]]; then
+        gesture_args=(
+            "$yolo_dir/.venv/bin/python" -u "$repo/scripts/pi5_gesture_servo.py"
+            --yolo-dir "$yolo_dir"
+            --rgb-url "http://127.0.0.1:8765/api/rgb.jpg"
+            --exclude-port "$lidar"
+            --exclude-port "$left"
+            --exclude-port "$right"
+        )
+        if [[ -n ${KENNY_ARDUINO_PATH:-} ]]; then
+            gesture_args+=(--port "$KENNY_ARDUINO_PATH")
+        fi
+        printf 'Starting gesture_servo (log: %s/gesture_servo.log)\n' "$logdir"
+        "${gesture_args[@]}" >"$logdir/gesture_servo.log" 2>&1 &
+        pids+=("$!")
+    else
+        printf 'Skipping gesture_servo (%s/.venv/bin/python not found).\n' "$yolo_dir"
+    fi
+fi
+
+if [[ -n ${KENNY_RENDER_URL:-} ]]; then
+    render_args=(
+        python3 -u "$repo/scripts/pi5_render_sync.py"
+        --render-url "$KENNY_RENDER_URL"
+        --debugger-url "http://127.0.0.1:8765"
+    )
+    if [[ -n ${KENNY_API_TOKEN:-} ]]; then
+        render_args+=(--token "$KENNY_API_TOKEN")
+    fi
+    printf 'Starting render_sync (log: %s/render_sync.log)\n' "$logdir"
+    "${render_args[@]}" >"$logdir/render_sync.log" 2>&1 &
+    pids+=("$!")
+fi
 
 printf 'Waiting for debugger at http://127.0.0.1:8765/ ...\n'
 for _ in $(seq 1 30); do

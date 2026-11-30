@@ -90,10 +90,22 @@ def main():
                 "chip identity not established; yaw-only candidate requires verified turn reports")
             deadline = time.monotonic() + args.seconds
             count = 0
+            consecutive_io_errors = 0
             try:
                 while rclpy.ok() and time.monotonic() < deadline:
                     start = time.monotonic()
-                    raw = struct.unpack(">hhhhhhh", reader.read(0x3b, 14))
+                    try:
+                        raw = struct.unpack(">hhhhhhh", reader.read(0x3b, 14))
+                    except OSError as exc:
+                        consecutive_io_errors += 1
+                        if consecutive_io_errors == 1 or consecutive_io_errors % 10 == 0:
+                            node.get_logger().warning(
+                                f"Transient IMU I2C read error ({consecutive_io_errors}/25): {exc}")
+                        if consecutive_io_errors >= 25:
+                            raise
+                        time.sleep(0.04)
+                        continue
+                    consecutive_io_errors = 0
                     accel, gyro = convert(raw, data["gyro_config"], data["accel_config"], bias)
                     msg = Imu()
                     msg.header.stamp = node.get_clock().now().to_msg()

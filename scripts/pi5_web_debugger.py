@@ -4,14 +4,18 @@ The web server owns no serial ports. Motion requires an independently running
 Collision Monitor and the guarded pi5_nav2_drive bridge. Bind to loopback only.
 """
 import argparse
+import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 import threading
 import time
+from urllib.error import URLError
 from urllib.parse import urlsplit
+from urllib.request import Request as UrlRequest, urlopen
 
 if __package__:
     from .pi5_drive_dry_run import TRACK_WIDTH, WHEEL_RADIUS
@@ -27,8 +31,56 @@ MIN_WHEEL_RPM = 1
 MAX_WHEEL_RPM = math.floor(MAX_LINEAR * 60 / (math.tau * WHEEL_RADIUS))
 DEFAULT_WHEEL_RPM = 25
 DEADMAN_SECONDS = 0.25
+LASER_YAW_OFFSET = math.pi  # LiDAR mounted 180 deg rotated relative to base_link forward
 ASSET = Path(__file__).resolve().parents[1] / "web" / "pi5_debugger.html"
 ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts" / "pi5"
+GESTURE_SERVICE_URL = os.environ.get("KENNY_GESTURE_URL", "http://127.0.0.1:8766")
+BASE_X = 0.0
+BASE_Y = 0.0
+BASE_YAW = 0.0
+BASE_YAW_TOLERANCE_DEG = 10.0
+GOAL_STOP_DIST = 0.12
+GOAL_OVERSHOOT_ARM_DIST = 0.25
+GOAL_OVERSHOOT_MARGIN = 0.04
+EMERGENCY_STOP_FRONT = 0.30
+EMERGENCY_STOP_LOOK = 0.28
+EMERGENCY_STOP_REAR = 0.35
+NAV_STUCK_SECONDS = 6.0
+BRIDGE_DISARM_SYNC_SECONDS = 1.0
+
+
+def fetch_gesture_status(base_url=GESTURE_SERVICE_URL, timeout=0.4):
+    try:
+        with urlopen(f"{base_url.rstrip('/')}/status", timeout=timeout) as reply:
+            return json.load(reply)
+    except (URLError, OSError, ValueError, TimeoutError):
+        return {"available": False, "connected": False}
+
+
+def send_lid_command(action=None, angle=None, base_url=GESTURE_SERVICE_URL, timeout=0.8):
+    payload = {}
+    if action is not None:
+        action_norm = str(action).strip().lower()
+        if action_norm not in ("open", "close"):
+            raise ValueError("action must be 'open' or 'close'")
+        payload["action"] = action_norm
+    elif angle is not None:
+        if isinstance(angle, bool) or not isinstance(angle, int) or not 0 <= angle <= 180:
+            raise ValueError("angle must be an integer in [0, 180]")
+        payload["angle"] = angle
+    else:
+        raise ValueError("provide action ('open'|'close') or integer angle")
+    req = UrlRequest(
+        f"{base_url.rstrip('/')}/servo",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=timeout) as reply:
+            return json.load(reply)
+    except (URLError, OSError, ValueError, TimeoutError) as exc:
+        raise ValueError(f"gesture lid controller unavailable: {exc}") from exc
 
 
 def saved_maps():
@@ -104,22 +156,228 @@ def _smooth_axis(v):
     return math.copysign(curved, v)
 
 
-def joystick_command(x, y, wheel_rpm=DEFAULT_WHEEL_RPM):
+def plan_shortest_path(grid, meta, start_xy, goal_xy, *, robot_radius=0.20, waypoint_step=0.35):
+    """Compute the shortest obstacle-free path on a 2D OccupancyGrid using 8-connected A*.
+
+    `grid` is a 2D sequence/array of shape (height, width) with ROS OccupancyGrid
+    values (-1 unknown, 0..100 occupancy probability). Returns a list of (x, y)
+    world-frame waypoints ending at `goal_xy`, or `[goal_xy]` if no map path exists.
+    """
+    w, h = int(meta["width"]), int(meta["height"])
+    res = float(meta["resolution"])
+    ox, oy = float(meta["origin_x"]), float(meta["origin_y"])
+    if w < 2 or h < 2 or res <= 0:
+        return [goal_xy]
+
+    def world_to_cell(wx, wy):
+        cx = int(math.floor((wx - ox) / res))
+        cy = int(math.floor((wy - oy) / res))
+        return max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+
+    def cell_to_world(cx, cy):
+        return (ox + (cx + 0.5) * res, oy + (cy + 0.5) * res)
+
+    sx, sy = world_to_cell(*start_xy)
+    gx, gy = world_to_cell(*goal_xy)
+    if (sx, sy) == (gx, gy):
+        return [goal_xy]
+
+    inflate_r = max(1, int(math.ceil(robot_radius / res)))
+    soft_r = inflate_r + max(1, int(math.ceil(0.10 / res)))
+
+    # Build obstacle & soft-buffer masks (use numpy/cv2 if available for <2 ms speed).
+    try:
+        import cv2
+        import numpy as np
+        arr = np.asarray(grid, dtype=np.int16)
+        occ = (arr >= 50).astype(np.uint8)
+        k_hard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inflate_r + 1, 2 * inflate_r + 1))
+        k_soft = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * soft_r + 1, 2 * soft_r + 1))
+        blocked = cv2.dilate(occ, k_hard) > 0
+        soft = cv2.dilate(occ, k_soft) > 0
+        unknown = arr < 0
+    except Exception:
+        occ_cells = [(x, y) for y in range(h) for x in range(w) if grid[y][x] >= 50]
+        blocked = [[False] * w for _ in range(h)]
+        soft = [[False] * w for _ in range(h)]
+        unknown = [[grid[y][x] < 0 for x in range(w)] for y in range(h)]
+        r2_hard = inflate_r * inflate_r
+        r2_soft = soft_r * soft_r
+        for ox_c, oy_c in occ_cells:
+            for dy in range(-soft_r, soft_r + 1):
+                ny = oy_c + dy
+                if not 0 <= ny < h:
+                    continue
+                for dx in range(-soft_r, soft_r + 1):
+                    nx = ox_c + dx
+                    if not 0 <= nx < w:
+                        continue
+                    d2 = dx * dx + dy * dy
+                    if d2 <= r2_hard:
+                        blocked[ny][nx] = True
+                    if d2 <= r2_soft:
+                        soft[ny][nx] = True
+
+    def is_blocked(cx, cy):
+        return bool(blocked[cy][cx])
+
+    def snap_free(cx, cy, max_r=8):
+        if not is_blocked(cx, cy):
+            return (cx, cy)
+        for r in range(1, max_r + 1):
+            best = None
+            best_d2 = 10**9
+            for dy in range(-r, r + 1):
+                ny = cy + dy
+                if not 0 <= ny < h:
+                    continue
+                for dx in range(-r, r + 1):
+                    if abs(dx) != r and abs(dy) != r:
+                        continue
+                    nx = cx + dx
+                    if 0 <= nx < w and not is_blocked(nx, ny):
+                        d2 = dx * dx + dy * dy
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best = (nx, ny)
+            if best is not None:
+                return best
+        return (cx, cy)
+
+    sx, sy = snap_free(sx, sy)
+    gx, gy = snap_free(gx, gy)
+    if (sx, sy) == (gx, gy):
+        return [goal_xy]
+
+    # 8-connected A* with octile heuristic.
+    neighbors = (
+        (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+        (1, 1, 1.41421356), (1, -1, 1.41421356), (-1, 1, 1.41421356), (-1, -1, 1.41421356),
+    )
+
+    def heuristic(cx, cy):
+        dx, dy = abs(cx - gx), abs(cy - gy)
+        return max(dx, dy) + 0.41421356 * min(dx, dy)
+
+    start_idx = sy * w + sx
+    goal_idx = gy * w + gx
+    g_score = {start_idx: 0.0}
+    came_from = {}
+    open_heap = [(heuristic(sx, sy), 0.0, start_idx)]
+    closed = set()
+    max_expansions = min(40000, w * h)
+    expansions = 0
+    found = False
+
+    while open_heap and expansions < max_expansions:
+        _, cur_g, cur = heapq.heappop(open_heap)
+        if cur in closed:
+            continue
+        if cur == goal_idx:
+            found = True
+            break
+        closed.add(cur)
+        expansions += 1
+        cx, cy = cur % w, cur // w
+        for dx, dy, step_cost in neighbors:
+            nx, ny = cx + dx, cy + dy
+            if not (0 <= nx < w and 0 <= ny < h):
+                continue
+            if is_blocked(nx, ny) and (nx, ny) != (gx, gy):
+                continue
+            # Prevent cutting diagonally through a tight obstacle corner.
+            if dx and dy and (is_blocked(cx + dx, cy) or is_blocked(cx, cy + dy)):
+                continue
+            nidx = ny * w + nx
+            if nidx in closed:
+                continue
+            penalty = 1.0
+            if soft[ny][nx]:
+                penalty += 0.8
+            if unknown[ny][nx]:
+                penalty += 0.4
+            tentative = cur_g + step_cost * penalty
+            if tentative < g_score.get(nidx, math.inf):
+                g_score[nidx] = tentative
+                came_from[nidx] = cur
+                heapq.heappush(open_heap, (tentative + heuristic(nx, ny), tentative, nidx))
+
+    if not found:
+        return [goal_xy]
+
+    # Reconstruct cell path and downsample into world waypoints.
+    cells_rev = [goal_idx]
+    cur = goal_idx
+    while cur in came_from:
+        cur = came_from[cur]
+        cells_rev.append(cur)
+    cells_rev.reverse()
+
+    waypoints = []
+    last_wx, last_wy = start_xy
+    for idx in cells_rev[1:-1]:
+        wx, wy = cell_to_world(idx % w, idx // w)
+        if math.hypot(wx - last_wx, wy - last_wy) >= waypoint_step:
+            waypoints.append((round(wx, 3), round(wy, 3)))
+            last_wx, last_wy = wx, wy
+    waypoints.append((round(goal_xy[0], 3), round(goal_xy[1], 3)))
+    return waypoints
+
+
+def differential_curve_cmd(base_speed, left_pct, right_pct):
+    """Convert Left%/Right% differential drive ratio to (vx, wz).
+
+    Tuned skid-steer curve table:
+      (100, 100)  -> Straight (150 PWM default run)
+      ( 60, 100)  -> Gentle left curve
+      ( 30, 100)  -> Sharper left curve
+      (  0, 100)  -> Tight left pivot around left wheels
+      (-100, 100) -> Spin in place CCW (210 PWM in pi5_nav2_drive)
+    """
+    v_left = base_speed * (left_pct / 100.0)
+    v_right = base_speed * (right_pct / 100.0)
+    vx = 0.5 * (v_left + v_right)
+    wz = (v_right - v_left) / TRACK_WIDTH
+    return (vx, wz)
+
+
+def joystick_command(x, y, wheel_rpm=DEFAULT_WHEEL_RPM, *, pivot_sign=1.0):
     if not all(type(v) in (float, int) and math.isfinite(v) and -1 <= v <= 1 for v in (x, y)):
         raise ValueError("joystick coordinates must be finite and within [-1, 1]")
     limit = valid_wheel_rpm(wheel_rpm) * math.tau * WHEEL_RADIUS / 60
-    # Snap near-horizontal full left/right deflections to a pure in-place turn.
-    if abs(x) >= 0.70 and abs(y) <= 0.22:
-        y = 0.0
-    sx = _smooth_axis(x)
-    sy = _smooth_axis(y)
-    # Scale partial stick travel, then keep both wheel targets within the
-    # limit when combining forward and turn. Preserve curvature at saturation.
-    linear = -sy * limit
-    angular = -sx * min(MAX_ANGULAR, 2 * limit / TRACK_WIDTH)
-    peak = abs(linear) + abs(angular) * TRACK_WIDTH / 2
-    scale = min(1., limit / peak) if peak else 1.
-    return linear * scale, angular * scale
+    mag = min(1.0, math.hypot(x, y))
+    if mag < 0.05:
+        return 0.0, 0.0
+    speed = _smooth_axis(mag) * limit
+    # Pure/near-horizontal Left or Right (East/West): zero-stall single-side pivot
+    # (outer wheel drives while inner wheel holds 0 RPM / 0 PWM). At max left/right,
+    # State.tick() alternates pivot_sign (+1/-1) to turn cleanly in place.
+    if abs(x) >= 0.15 and abs(y) <= 0.25:
+        v_active = min(speed, MAX_ANGULAR * TRACK_WIDTH)
+        direction = -1.0 if x > 0 else 1.0  # x < 0 is Left (CCW +), x > 0 is Right (CW -)
+        sign = 1.0 if pivot_sign >= 0 else -1.0
+        linear = 0.5 * v_active * sign
+        angular = direction * (v_active / TRACK_WIDTH)
+        return linear, angular
+    # Forward/reverse + smooth diagonal steering (NE/NW/SE/SW):
+    # Outer wheel keeps full stick speed while inner wheel slows smoothly (e.g. ~45%
+    # at 45 deg NE/NW) without ever reversing, giving smooth, natural arcs.
+    forward_sign = -1.0 if y > 0 else 1.0
+    denom = abs(x) + abs(y)
+    turn_ratio = (abs(x) / denom) if denom > 1e-6 else 0.0
+    v_outer = forward_sign * speed
+    v_inner = v_outer * max(0.0, 1.0 - 1.1 * turn_ratio)
+    if x < 0.0:
+        v_left, v_right = v_inner, v_outer
+    else:
+        v_left, v_right = v_outer, v_inner
+    linear = 0.5 * (v_left + v_right)
+    angular = (v_right - v_left) / TRACK_WIDTH
+    if abs(angular) > MAX_ANGULAR:
+        scale = MAX_ANGULAR / abs(angular)
+        linear *= scale
+        angular *= scale
+    return linear, angular
 
 
 class State:
@@ -131,8 +389,11 @@ class State:
         from rcl_interfaces.srv import SetParametersAtomically
         from sensor_msgs.msg import Image, Imu, JointState, LaserScan
         from std_srvs.srv import SetBool
+        from tf2_ros import Buffer, TransformListener
 
         self.node = node
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, node)
         self.lock = threading.RLock()
         self.token = secrets.token_urlsafe(32)
         self.armed = False
@@ -150,10 +411,25 @@ class State:
         self.nav_info = {}
         self.nav_cmd = (0., 0.)
         self.nav_deadline = 0.
+        self.nav_started_at = 0.
+        self.nav_progress_time = 0.
+        self.nav_progress_pose = None
+        self.nav_min_dist = math.inf
+        self.nav_prev_yaw = None
+        self.nav_prev_yaw_time = 0.
+        self.base_pos_reached = False
+        self.nav_path = []
+        self.nav_path_index = 0
+        self.nav_last_replan = 0.
+        self.map_grid = None
+        self.bridge_disarmed_since = None
+        self.turn180_active = False
         self.turn180_done = False
         self.turn180_accum = 0.
         self.turn180_prev_yaw = None
         self.turn180_dir = 1.
+        self.final_approach_start = 0.
+        self.final_min_dist = math.inf
         self.turn360_active = False
         self.turn360_accum = 0.
         self.turn360_prev_yaw = None
@@ -162,6 +438,12 @@ class State:
         self.turn360_last_spin = 0.
         self.spin_last_ok = 0.
         self.spin_nudge_sign = 1.
+        self.mpu_yaw_rad = 0.
+        self.mpu_last_time = None
+        self.turn_skid_since = None
+        self.turn_skid = False
+        self.turn_skid_nudge_until = 0.
+        self.turn_skid_nudge_sign = 1.
         self.latest = {}
         self.frames = {}
         self.last_image = {}
@@ -208,6 +490,7 @@ class State:
             with self.lock:
                 self.frames["live_map"] = bytes(encoded)
                 self.latest["live_map"] = (now, meta)
+                self.map_grid = (cells, meta)
         except Exception as exc:
             with self.lock:
                 self.error = f"live map view: {exc}"
@@ -269,50 +552,187 @@ class State:
                 raise ValueError("drop a goal pin on the map first")
         self.arm(60, MAX_MANUAL_PWM, force=True)
         with self.lock:
+            if not self.armed:
+                return
             now = time.monotonic()
             self.navigating = True
+            self.turn360_active = False
             self.nav_state = "FORWARD"
+            self.nav_cmd = (0.0, 0.0)
+            self.nav_started_at = now
             self.nav_deadline = now + max(5.0, min(60.0, float(seconds)))
+            self.nav_progress_time = now
+            self.nav_progress_pose = None
+            self.nav_min_dist = math.inf
+            self.nav_prev_yaw = None
+            self.nav_prev_yaw_time = now
+            self.base_pos_reached = False
+            self.nav_path = []
+            self.nav_path_index = 0
+            self.nav_last_replan = 0.
+            self.bridge_disarmed_since = None
+            self.turn180_active = False
             self.turn180_done = False
             self.turn180_accum = 0.0
             self.turn180_prev_yaw = None
             self.turn180_dir = 1.0
+            self.final_approach_start = 0.0
+            self.final_min_dist = math.inf
             self.spin_last_ok = now
+            self.pivot_phase_start = None
+            self.pivot_phase_sign = 1.0
+            self.turn_skid_since = None
+            self.turn_skid = False
+            self.turn_skid_nudge_until = 0.0
             self.error = f"Navigating to ({self.goal['x']:.2f}, {self.goal['y']:.2f})"
 
-    def _in_place_spin(self, now, direction, front, rear, gyro_z):
-        """Pure in-place spin (vx=0, wz=±2.40) with brief MPU-triggered unstick pulse."""
-        if abs(gyro_z) >= 2.5:
-            self.spin_last_ok = now
-            return (0.0, direction * 2.40)
-        stalled_for = now - self.spin_last_ok
-        if stalled_for > 1.3:
-            if stalled_for < 1.7:
-                # Brief 0.4 s unstick nudge when tyres bind on a tile ridge.
-                nudge = 0.16 * self.spin_nudge_sign
-                if nudge > 0 and front < 0.55:
-                    nudge = -0.16 if rear > 0.50 else 0.0
-                elif nudge < 0 and rear < 0.50:
-                    nudge = 0.16 if front > 0.55 else 0.0
-                return (nudge, direction * 1.60)
-            self.spin_nudge_sign *= -1.0
-            self.spin_last_ok = now
-        return (0.0, direction * 2.40)
+    def return_to_base(self, seconds=45.0):
+        self.set_goal(0.0, 0.0, 0.0, source="return_to_base")
+        self.start_goal_nav(seconds=seconds)
+        with self.lock:
+            self.error = "Returning to base (0.00, 0.00, 0.0°)"
+
+    def _measure_yaw_rate_dps(self, now, cur_yaw):
+        """Return live IMU gyro Z (deg/s) when fresh, else derive yaw rate from pose."""
+        if self.fresh("imu", 0.50):
+            return self.latest["imu"][1]["gyro_dps"][2]
+        prev_yaw = getattr(self, "nav_prev_yaw", None)
+        prev_t = getattr(self, "nav_prev_yaw_time", 0.0)
+        self.nav_prev_yaw = cur_yaw
+        self.nav_prev_yaw_time = now
+        if prev_yaw is None or now - prev_t <= 1e-3:
+            return 0.0
+        dyaw = (cur_yaw - prev_yaw + math.pi) % math.tau - math.pi
+        return math.degrees(dyaw) / (now - prev_t)
+
+    def _validate_turn_with_mpu(self, now, direction, front, rear, yaw_rate_dps):
+        """Validate in-place turn against live MPU gyro Z; detect wheel skid and trigger breakaway nudge."""
+        if not self.fresh("imu", 0.50):
+            self.turn_skid_since = None
+            self.turn_skid = False
+            return 0.0
+        # Active breakaway nudge pulse to get off a slippery/skidding spot.
+        if now < getattr(self, "turn_skid_nudge_until", 0.0):
+            nudge_sign = getattr(self, "turn_skid_nudge_sign", 1.0)
+            if (nudge_sign > 0 and front > 0.55) or (nudge_sign < 0 and rear > 0.55):
+                return 0.12 * nudge_sign
+            self.turn_skid_nudge_until = 0.0
+        # MPU confirms physical rotation in the commanded direction (>= 5 deg/s).
+        if yaw_rate_dps * direction >= 5.0:
+            self.turn_skid_since = None
+            self.turn_skid = False
+            return 0.0
+        skid_since = getattr(self, "turn_skid_since", None)
+        if skid_since is None:
+            self.turn_skid_since = now
+            self.turn_skid = False
+            return 0.0
+        if now - skid_since >= 1.0:
+            self.turn_skid = True
+            # Try a brief 0.35 s breakaway nudge if there is safe clearance (> 0.55 m).
+            nudge_sign = getattr(self, "turn_skid_nudge_sign", 1.0)
+            if nudge_sign > 0 and front <= 0.55 and rear > 0.55:
+                nudge_sign = -1.0
+            elif nudge_sign < 0 and rear <= 0.55 and front > 0.55:
+                nudge_sign = 1.0
+            if (nudge_sign > 0 and front > 0.55) or (nudge_sign < 0 and rear > 0.55):
+                self.turn_skid_nudge_sign = -nudge_sign
+                self.turn_skid_nudge_until = now + 0.35
+                self.turn_skid_since = now + 0.35
+                return 0.12 * nudge_sign
+        return 0.0
+
+    def _in_place_spin(self, now, direction, front, rear, yaw_rate_dps, err_rad=None):
+        """Pure 4-wheel counter-rotation in place (-100% / +100%, 210 PWM in drive bridge).
+
+        Uses vx = 0.0 so Kenny spins cleanly on the spot with zero forward/back
+        drift, relying on the 210 PWM in-place turn authority in pi5_nav2_drive.py.
+        When the MPU gyro is fresh and detects sustained wheel skid (< 5 deg/s
+        for >= 1.0 s), applies a brief clearance-checked breakaway nudge.
+        """
+        vx = self._validate_turn_with_mpu(now, direction, front, rear, yaw_rate_dps)
+        if err_rad is None or abs(err_rad) >= math.radians(40.0):
+            wz = direction * 2.2
+        else:
+            gyro_rad = abs(math.radians(yaw_rate_dps))
+            mag = max(1.4, min(2.2, 2.8 * abs(err_rad) - 0.12 * gyro_rad))
+            wz = direction * mag
+        return (vx, wz)
+
+    def _turn_toward(self, now, err, front, rear, yaw_rate_dps):
+        """Turn in place via zero-stall alternating pivot to aim directly at the waypoint."""
+        direction = 1.0 if err > 0 else -1.0
+        return self._in_place_spin(now, direction, front, rear, yaw_rate_dps, err_rad=err)
+
+    @staticmethod
+    def _dodge_dir(err, left, right):
+        """Prefer dodging toward the goal/waypoint side whenever it has >= 0.55 m clearance."""
+        if err > 0.15 and left >= 0.55:
+            return 1.0
+        if err < -0.15 and right >= 0.55:
+            return -1.0
+        return 1.0 if left >= right else -1.0
+
+    def _plan_nav_path(self, now, pose):
+        """Plan or refresh the shortest A* path on the live SLAM /map to self.goal."""
+        goal_xy = (self.goal["x"], self.goal["y"])
+        if self.map_grid is None:
+            self.nav_path = [goal_xy]
+        else:
+            grid, meta = self.map_grid
+            self.nav_path = plan_shortest_path(grid, meta, (pose["x"], pose["y"]), goal_xy)
+        self.nav_path_index = 0
+        self.nav_last_replan = now
+
+    def _select_waypoint(self, now, pose):
+        """Return the active (wx, wy) lookahead waypoint along the shortest A* path."""
+        goal_xy = (self.goal["x"], self.goal["y"])
+        if not self.nav_path or (self.map_grid is not None and now - self.nav_last_replan >= 3.0):
+            self._plan_nav_path(now, pose)
+        # Advance past waypoints Kenny has already reached (within 0.30 m).
+        while self.nav_path_index < len(self.nav_path) - 1:
+            wx, wy = self.nav_path[self.nav_path_index]
+            if math.hypot(wx - pose["x"], wy - pose["y"]) <= 0.30:
+                self.nav_path_index += 1
+            else:
+                break
+        return self.nav_path[self.nav_path_index] if self.nav_path else goal_xy
 
     def start_turn_360(self, direction=1.0, seconds=60.0):
         self.arm(120, MAX_MANUAL_PWM, force=True)
         with self.lock:
+            if not self.armed:
+                return
             now = time.monotonic()
             self.navigating = True
             self.turn360_active = True
+            self.turn180_active = False
+            self.turn180_done = False
             self.nav_state = "TURN_360"
+            self.nav_cmd = (0.0, 0.0)
+            self.nav_started_at = now
             self.nav_deadline = now + max(10.0, min(90.0, float(seconds)))
+            self.nav_progress_time = now
+            self.nav_progress_pose = None
+            self.nav_min_dist = math.inf
+            self.nav_prev_yaw = None
+            self.nav_prev_yaw_time = now
+            self.base_pos_reached = False
+            self.nav_path = []
+            self.nav_path_index = 0
+            self.nav_last_replan = 0.
+            self.bridge_disarmed_since = None
             self.turn360_accum = 0.0
             self.turn360_prev_yaw = None
             self.turn360_dir = 1.0 if float(direction) >= 0 else -1.0
             self.turn360_arc_sign = 1.0
             self.turn360_last_spin = now
             self.spin_last_ok = now
+            self.pivot_phase_start = None
+            self.pivot_phase_sign = 1.0
+            self.turn_skid_since = None
+            self.turn_skid = False
+            self.turn_skid_nudge_until = 0.0
             self.error = "Executing 360° MPU-validated turn"
 
     def _compute_turn360_cmd(self, now):
@@ -322,10 +742,11 @@ class State:
         if not self.fresh("odom", 0.35) or not self.fresh("lidar", 0.35):
             self.disarm("LiDAR or odometry stale during 360° turn")
             return (0.0, 0.0)
-        use_mpu = self.fresh("fused", 0.50) and self.fresh("imu", 0.50)
+        imu_fresh = self.fresh("imu", 0.50)
+        use_mpu = self.fresh("fused", 0.50) and imu_fresh
         pose = self.latest["fused"][1] if use_mpu else self.latest["odom"][1]
-        cur_yaw = math.radians(pose["yaw"])
-        gyro_z = self.latest["imu"][1]["gyro_dps"][2] if self.fresh("imu", 0.50) else 0.0
+        cur_yaw = getattr(self, "mpu_yaw_rad", 0.0) if (imu_fresh and not use_mpu) else math.radians(pose["yaw"])
+        gyro_z = self.latest["imu"][1]["gyro_dps"][2] if imu_fresh else 0.0
         if self.turn360_prev_yaw is None:
             self.turn360_prev_yaw = cur_yaw
         dyaw = (cur_yaw - self.turn360_prev_yaw + math.pi) % math.tau - math.pi
@@ -337,18 +758,82 @@ class State:
             self.turn360_last_spin = now
         front, left, right, rear, look_clear = self._lidar_sectors()
         deg_done = round(math.degrees(self.turn360_accum), 1)
+        cmd = self._in_place_spin(now, self.turn360_dir, front, rear, gyro_z)
         self.nav_info = {
-            "source": "MPU+EKF" if use_mpu else "wheel-odom",
+            "source": "MPU+EKF" if use_mpu else ("MPU-gyro" if imu_fresh else "wheel-odom"),
             "dist_m": 0.0,
             "err_deg": round(360.0 - deg_done, 1),
             "gyro_z_dps": round(gyro_z, 1),
             "look_clear_m": round(look_clear, 2),
             "turn360_deg": deg_done,
+            "mpu_validated": imu_fresh,
+            "turn_skid": bool(getattr(self, "turn_skid", False)),
         }
         if self.turn360_accum >= math.radians(355.0):
             self.disarm(f"360° in-place turn complete! ({deg_done:.0f}° validated by {self.nav_info['source']})")
             return (0.0, 0.0)
-        return self._in_place_spin(now, self.turn360_dir, front, rear, gyro_z)
+        return cmd
+
+    def _check_nav_progress(self, now, pose, cur_yaw):
+        """Return False and disarm if Kenny makes no position/yaw progress for NAV_STUCK_SECONDS.
+
+        When the MPU gyro is fresh, yaw progress is validated against MPU-integrated
+        rotation so wheel skid on a slippery floor cannot reset the stuck timer.
+        """
+        imu_fresh = self.fresh("imu", 0.50)
+        mpu_yaw = getattr(self, "mpu_yaw_rad", 0.0)
+        if self.nav_progress_pose is None:
+            self.nav_progress_pose = (pose["x"], pose["y"], cur_yaw, mpu_yaw)
+            self.nav_progress_time = now
+            return True
+        px, py, pyaw = self.nav_progress_pose[:3]
+        pmpu = self.nav_progress_pose[3] if len(self.nav_progress_pose) > 3 else mpu_yaw
+        moved = math.hypot(pose["x"] - px, pose["y"] - py)
+        turned = (
+            abs(mpu_yaw - pmpu)
+            if imu_fresh
+            else abs((cur_yaw - pyaw + math.pi) % math.tau - math.pi)
+        )
+        if moved >= 0.05 or turned >= math.radians(10.0):
+            self.nav_progress_pose = (pose["x"], pose["y"], cur_yaw, mpu_yaw)
+            self.nav_progress_time = now
+            return True
+        if now - self.nav_progress_time >= NAV_STUCK_SECONDS:
+            reason = (
+                "Navigation stopped: wheels skidding / no MPU rotation progress"
+                if getattr(self, "turn_skid", False)
+                else "Navigation stopped: no progress (stuck or blocked)"
+            )
+            self.disarm(reason)
+            return False
+        return True
+
+    def _update_map_pose(self, now):
+        """Query TF2 map -> base_link so goal navigation uses the exact SLAM map frame."""
+        tf_buffer = getattr(self, "tf_buffer", None)
+        if tf_buffer is None:
+            return
+        try:
+            from rclpy.time import Time
+            t = tf_buffer.lookup_transform("map", "base_link", Time())
+            tr = t.transform.translation
+            q = t.transform.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            self.latest["map_pose"] = (now, {
+                "x": round(tr.x, 3),
+                "y": round(tr.y, 3),
+                "yaw": round(math.degrees(yaw), 1),
+            })
+        except Exception:
+            pass
+
+    def _nav_pose(self):
+        """Return (pose_dict, source_label) preferring SLAM map_pose over IMU-fused or raw odom."""
+        if self.fresh("map_pose", 0.50):
+            return self.latest["map_pose"][1], "SLAM-map"
+        if self.fresh("fused", 0.50) and self.fresh("imu", 0.50):
+            return self.latest["fused"][1], "MPU+EKF"
+        return self.latest["odom"][1], "wheel-odom"
 
     def _compute_nav_cmd(self, now):
         if self.turn360_active:
@@ -359,109 +844,150 @@ class State:
         if not self.fresh("odom", 0.35) or not self.fresh("lidar", 0.35):
             self.disarm("LiDAR or odometry stale during navigation")
             return (0.0, 0.0)
-        # Prefer MPU-fused pose (/kenny/odom/fused_candidate) so skid-steer wheel
-        # slip never causes under-turning; fall back to /odom only if stale.
-        use_mpu = self.fresh("fused", 0.50) and self.fresh("imu", 0.50)
-        pose = self.latest["fused"][1] if use_mpu else self.latest["odom"][1]
-        dx = self.goal["x"] - pose["x"]
-        dy = self.goal["y"] - pose["y"]
-        dist = math.hypot(dx, dy)
+        pose, pose_source = self._nav_pose()
+        goal_dx = self.goal["x"] - pose["x"]
+        goal_dy = self.goal["y"] - pose["y"]
+        dist = math.hypot(goal_dx, goal_dy)
+        wx, wy = self._select_waypoint(now, pose)
+        wp_dx = wx - pose["x"]
+        wp_dy = wy - pose["y"]
         front, left, right, rear, look_clear = self._lidar_sectors()
-        target_yaw = math.atan2(dy, dx)
+        target_yaw = math.atan2(goal_dy, goal_dx) if dist < 0.45 else math.atan2(wp_dy, wp_dx)
         cur_yaw = math.radians(pose["yaw"])
         err = (target_yaw - cur_yaw + math.pi) % math.tau - math.pi
-        gyro_z = self.latest["imu"][1]["gyro_dps"][2] if self.fresh("imu", 0.50) else 0.0
+        gyro_z = self._measure_yaw_rate_dps(now, cur_yaw)
+        is_return_base = self.goal.get("source") == "return_to_base"
         self.nav_info = {
-            "source": "MPU+EKF" if use_mpu else "wheel-odom",
+            "source": pose_source,
             "dist_m": round(dist, 2),
             "err_deg": round(math.degrees(err), 1),
             "gyro_z_dps": round(gyro_z, 1),
             "look_clear_m": round(look_clear, 2),
-            "turn180_deg": round(math.degrees(self.turn180_accum), 1),
-            "turn180_done": self.turn180_done,
+            "waypoints": max(0, len(self.nav_path) - self.nav_path_index),
+            "mpu_validated": self.fresh("imu", 0.50),
+            "turn_skid": bool(getattr(self, "turn_skid", False)),
         }
 
-        # Close to goal (< 0.45 m): execute a 180-deg turn validated by MPU,
-        # then finish pulling into the exact goal spot.
-        if not self.turn180_done and dist < 0.45:
-            self.nav_state = "ARRIVAL_TURN_180"
-            if self.turn180_prev_yaw is None:
-                self.turn180_prev_yaw = cur_yaw
-                self.turn180_accum = 0.0
-                self.turn180_dir = 1.0 if left >= right else -1.0
-            dyaw = (cur_yaw - self.turn180_prev_yaw + math.pi) % math.tau - math.pi
-            self.turn180_prev_yaw = cur_yaw
-            self.turn180_accum += abs(dyaw)
-            self.nav_info["turn180_deg"] = round(math.degrees(self.turn180_accum), 1)
-            if self.turn180_accum >= math.radians(170.0):
-                self.turn180_done = True
-                self.nav_state = "FINAL_APPROACH"
-            else:
-                return self._in_place_spin(now, self.turn180_dir, front, rear, gyro_z)
+        if not self._check_nav_progress(now, pose, cur_yaw):
+            return (0.0, 0.0)
 
-        if self.turn180_done:
-            if dist < 0.28:
-                self.disarm(f"Goal reached! 180° MPU validated ({self.goal['x']:.2f}, {self.goal['y']:.2f})")
+        # Return-to-base final heading alignment at (0, 0, 0°):
+        if is_return_base and (self.base_pos_reached or dist <= GOAL_STOP_DIST):
+            self.base_pos_reached = True
+            base_yaw_err = (BASE_YAW - cur_yaw + math.pi) % math.tau - math.pi
+            self.nav_info["err_deg"] = round(math.degrees(base_yaw_err), 1)
+            if abs(base_yaw_err) <= math.radians(BASE_YAW_TOLERANCE_DEG):
+                self.disarm(f"Returned to base (0.00, 0.00, 0.0°) [{pose_source}]")
                 return (0.0, 0.0)
+            self.nav_state = "ALIGN_BASE_YAW"
+            return self._in_place_spin(now, 1.0 if base_yaw_err > 0 else -1.0, front, rear, gyro_z, err_rad=base_yaw_err)
+
+        # Exact goal stop: disarm immediately once within GOAL_STOP_DIST (12 cm).
+        if dist <= GOAL_STOP_DIST:
+            self.disarm(f"Goal reached! ({self.goal['x']:.2f}, {self.goal['y']:.2f}) [{pose_source}]")
+            return (0.0, 0.0)
+
+        # Overshoot / closest-approach guard: if Kenny got within 25 cm of the
+        # pin and starts moving away by > 4 cm, stop right there instead of orbiting.
+        self.nav_min_dist = min(self.nav_min_dist, dist)
+        if self.nav_min_dist <= GOAL_OVERSHOOT_ARM_DIST and dist > self.nav_min_dist + GOAL_OVERSHOOT_MARGIN:
+            if is_return_base:
+                self.base_pos_reached = True
+                base_yaw_err = (BASE_YAW - cur_yaw + math.pi) % math.tau - math.pi
+                if abs(base_yaw_err) <= math.radians(BASE_YAW_TOLERANCE_DEG):
+                    self.disarm(f"Returned to base (closest {self.nav_min_dist:.2f} m, 0.0°) [{pose_source}]")
+                    return (0.0, 0.0)
+                self.nav_state = "ALIGN_BASE_YAW"
+                return self._in_place_spin(now, 1.0 if base_yaw_err > 0 else -1.0, front, rear, gyro_z, err_rad=base_yaw_err)
+            self.disarm(
+                f"Goal reached (closest {self.nav_min_dist:.2f} m; {pose_source})"
+            )
+            return (0.0, 0.0)
+
+        # Hard emergency obstacle stop (essential because goal nav uses force=True):
+        # never drive forward into an obstacle within the commissioning stop radius.
+        if front < EMERGENCY_STOP_FRONT or look_clear < EMERGENCY_STOP_LOOK:
+            if dist <= 0.45:
+                self.disarm(f"Stopped at goal boundary ({dist:.2f} m; obstacle at {min(front, look_clear):.2f} m)")
+                return (0.0, 0.0)
+            if rear > 0.45:
+                self.nav_state = "REVERSE"
+                rev_wz = 1.25 if (err > 0 if abs(err) > 0.2 else left >= right) else -1.25
+                return (-0.14, rev_wz)
+            self.disarm(f"Emergency obstacle stop (front {front:.2f} m, rear {rear:.2f} m)")
+            return (0.0, 0.0)
+
+        # Precision final approach (< 0.45 m): rotate in place to aim dead-on
+        # at the pin (<= 8 deg hysteresis), then creep straight in.
+        if dist < 0.45:
+            turn_thresh = math.radians(8.0) if self.nav_state == "TURN_TO_GOAL" else math.radians(16.0)
+            if abs(err) > turn_thresh:
+                self.nav_state = "TURN_TO_GOAL"
+                return self._turn_toward(now, err, front, rear, gyro_z)
             self.nav_state = "FINAL_APPROACH"
-            rear_yaw = cur_yaw + math.pi
-            rear_err = (target_yaw - rear_yaw + math.pi) % math.tau - math.pi
-            if abs(rear_err) < math.radians(45.0) and rear > 0.45 and dist < 0.70:
-                # Back smoothly into the goal (+rear_err rotates the rear CCW toward goal).
-                wz = max(-0.55, min(0.55, 1.0 * rear_err))
-                return (-0.12, wz)
-            if front < 0.50:
-                self.disarm(f"Goal reached! 180° MPU validated ({self.goal['x']:.2f}, {self.goal['y']:.2f})")
-                return (0.0, 0.0)
-            wz = max(-0.90, min(0.90, 1.4 * err))
-            return (0.12, wz)
+            speed = max(0.06, 0.14 * (dist / 0.45)) * max(0.4, math.cos(err))
+            gyro_rad = math.radians(gyro_z)
+            wz = max(-0.85, min(0.85, 1.8 * err - 0.18 * gyro_rad))
+            return (speed, wz)
 
         if self.nav_state == "REVERSE":
-            if rear < 0.45 or front >= 0.78:
+            if rear < EMERGENCY_STOP_REAR:
+                if front < EMERGENCY_STOP_FRONT + 0.05:
+                    self.disarm(f"Emergency obstacle stop: boxed in (front {front:.2f} m, rear {rear:.2f} m)")
+                    return (0.0, 0.0)
+                self.nav_state = "TURN_TO_GOAL"
+            elif rear < 0.45 or front >= 0.55:
                 self.nav_state = "TURN_TO_GOAL"
             else:
                 rev_wz = 1.25 if (err > 0 if abs(err) > 0.2 else left >= right) else -1.25
-                return (-0.15, rev_wz)
-
-        # Zero-stall pivot-arc turning:
-        # On 4WD rubber tyres + textured tiles, reversing the inner wheel at low
-        # RPM causes skid-steer stall. Setting vx=±0.15, wz=±1.25 drives the outer
-        # side at ~71 RPM while keeping the inner side inside the 1.5 RPM deadband
-        # (~0.75 RPM -> 0 PWM), producing a tight, zero-stall 23 cm arc.
-        if front < 0.65:
-            if rear > 0.55:
-                self.nav_state = "REVERSE"
-                rev_wz = 1.25 if (err > 0 if abs(err) > 0.2 else left >= right) else -1.25
-                return (-0.15, rev_wz)
-            self.nav_state = "DODGE"
-            return (0.15, 1.25 if left >= right else -1.25)
-
-        # Rotate in place whenever the goal is outside the 70° front viewing cone
-        # (|err| > 35°), and transition to smooth forward curving once within ±25°.
-        turn_thresh = math.radians(25.0) if self.nav_state == "TURN_TO_GOAL" else math.radians(35.0)
-        if abs(err) > turn_thresh:
-            self.nav_state = "TURN_TO_GOAL"
-            return self._in_place_spin(now, 1.0 if err > 0 else -1.0, front, rear, gyro_z)
+                return (-0.14, rev_wz)
 
         # Validate where Kenny is looking with the live LiDAR forward cone (+/-25 deg).
-        required_clear = min(0.75, max(0.45, dist - 0.10))
-        if look_clear < required_clear or front < 0.70:
-            self.nav_state = "LIDAR_DODGE"
-            return (0.15, 1.25 if left >= right else -1.25)
+        # When blocked, spin in place (-100%/100% at 210 PWM) toward the clearer side.
+        required_clear = min(0.62, max(0.42, dist - 0.10))
+        clear_hyst = 0.08 if self.nav_state == "TURN_CLEAR" else 0.0
+        if front < 0.58 + clear_hyst or look_clear < required_clear + clear_hyst:
+            dodge_sign = self._dodge_dir(err, left, right)
+            if rear > 0.55 and front < 0.42:
+                self.nav_state = "REVERSE"
+                return (-0.14, 1.25 * dodge_sign)
+            self.nav_state = "TURN_CLEAR"
+            return self._in_place_spin(now, dodge_sign, front, rear, gyro_z)
 
-        if left < 0.50 and right > left + 0.08:
+        # Not facing near the goal (> 35 deg, or finishing an in-place turn down to 12 deg):
+        # spin in place (-100% / 100% at 210 PWM) to face the goal FIRST before proceeding.
+        spin_thresh = math.radians(12.0) if self.nav_state == "TURN_TO_GOAL" else math.radians(35.0)
+        if abs(err) > spin_thresh:
+            self.nav_state = "TURN_TO_GOAL"
+            return self._turn_toward(now, err, front, rear, gyro_z)
+
+        # Base forward speed (150 PWM default run in pi5_nav2_drive), tapering near goal.
+        base_speed = 0.18 if dist > 0.60 else max(0.10, 0.18 * (dist / 0.60))
+
+        # Side-wall gentle curve avoidance (60% / 100%).
+        if left < 0.36 and right > left + 0.12:
             self.nav_state = "DODGE_RIGHT"
-            return (0.15, -1.15)
-        if right < 0.50 and left > right + 0.08:
+            return differential_curve_cmd(base_speed, 100, 60)
+        if right < 0.36 and left > right + 0.12:
             self.nav_state = "DODGE_LEFT"
-            return (0.15, 1.15)
+            return differential_curve_cmd(base_speed, 60, 100)
+
+        # Facing near the goal -> proceed forward and adjust heading with differential curves:
+        #   24..35 deg -> Sharper curve (30% / 100%)
+        #   10..24 deg -> Gentle curve  (60% / 100%)
+        #    0..10 deg -> Straight      (100% / 100%)
+        abs_err_deg = math.degrees(abs(err))
+        if abs_err_deg > 24.0:
+            self.nav_state = "CURVE_SHARP"
+            return differential_curve_cmd(base_speed, 30, 100) if err > 0 else differential_curve_cmd(base_speed, 100, 30)
+        if abs_err_deg > 10.0:
+            self.nav_state = "CURVE_GENTLE"
+            return differential_curve_cmd(base_speed, 60, 100) if err > 0 else differential_curve_cmd(base_speed, 100, 60)
 
         self.nav_state = "FORWARD"
-        # Smooth approach deceleration near the goal + MPU gyro-damped steering.
-        speed = 0.16 if dist > 0.55 else max(0.08, 0.16 * (dist / 0.55))
         gyro_rad = math.radians(gyro_z)
-        wz = max(-1.15, min(1.15, 1.5 * err - 0.15 * gyro_rad))
-        return (speed, wz)
+        wz = max(-0.45, min(0.45, 1.2 * err - 0.15 * gyro_rad))
+        return (base_speed, wz)
 
     def receive(self, key, msg):
         now = time.monotonic()
@@ -497,7 +1023,7 @@ class State:
         if key == "lidar":
             ranges = [round(v, 2) if math.isfinite(v) and msg.range_min <= v <= msg.range_max else None
                       for v in msg.ranges]
-            data = {"angle_min": msg.angle_min, "angle_increment": msg.angle_increment,
+            data = {"angle_min": msg.angle_min + LASER_YAW_OFFSET, "angle_increment": msg.angle_increment,
                     "ranges": ranges, "range_max": msg.range_max,
                     "nearest": min((v for v in ranges if v is not None), default=None)}
         elif key in ("odom", "fused"):
@@ -512,6 +1038,14 @@ class State:
                                  (msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z)],
                     "accel_mps2": [round(v, 2) for v in
                                    (msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z)]}
+            wz = float(msg.angular_velocity.z)
+            if math.isfinite(wz):
+                prev_t = getattr(self, "mpu_last_time", None)
+                if prev_t is not None:
+                    dt = now - prev_t
+                    if 0.0 < dt <= 0.5:
+                        self.mpu_yaw_rad = getattr(self, "mpu_yaw_rad", 0.0) + wz * dt
+                self.mpu_last_time = now
         else:
             data = {item.hardware_id: {"state": item.message,
                     **{value.key: value.value for value in item.values}} for item in msg.status}
@@ -528,24 +1062,93 @@ class State:
         publishers = self.node.get_publishers_info_by_topic("/cmd_vel_smoothed")
         return len(publishers) == 1 and publishers[0].node_name == self.node.get_name()
 
+    def _publish_twist(self, linear, angular):
+        if self.publisher is None or self.node is None:
+            return
+        from geometry_msgs.msg import TwistStamped
+        msg = TwistStamped()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        msg.header.frame_id = "base_link"
+        msg.twist.linear.x, msg.twist.angular.z = float(linear), float(angular)
+        self.publisher.publish(msg)
+
+    def _filter_nav_cmd(self, target_vx, target_wz):
+        """Smooth navigation commands while snapping stops and pivot transitions cleanly."""
+        if abs(target_vx) < 1e-4 and abs(target_wz) < 1e-4:
+            self.nav_cmd = (0.0, 0.0)
+            return self.nav_cmd
+        alpha = 0.30
+        prev_vx, prev_wz = self.nav_cmd
+        # Pivot phase flip (forward pivot <-> reverse pivot) or reversal: snap both
+        # components so the inactive side stays at 0 RPM instead of counter-rotating.
+        if target_vx * prev_vx < 0:
+            self.nav_cmd = (target_vx, target_wz)
+            return self.nav_cmd
+        # Never carry forward/reverse momentum into an in-place spin.
+        if abs(target_vx) < 1e-4:
+            linear = 0.0
+        else:
+            linear = alpha * target_vx + (1.0 - alpha) * prev_vx
+        # Never carry high turn angular velocity into straight forward motion.
+        if abs(prev_wz) > 0.8 and abs(target_wz) < 0.5 and abs(target_vx) >= 1e-4:
+            angular = target_wz
+        elif abs(target_wz) < 1e-4 or target_wz * prev_wz < 0:
+            angular = 0.0 if abs(target_wz) < 1e-4 else 0.65 * target_wz
+        else:
+            alpha_w = 0.65 if (abs(target_wz) >= 1.0 and abs(prev_wz) < 0.8) else alpha
+            angular = alpha_w * target_wz + (1.0 - alpha_w) * prev_wz
+        self.nav_cmd = (linear, angular)
+        return self.nav_cmd
+
+    def _sync_bridge_disarm(self, now):
+        """Sync debugger state if pi5_nav2_drive self-disarmed (e.g. wheel fault)."""
+        if not self.navigating or (now - self.nav_started_at) < BRIDGE_DISARM_SYNC_SECONDS:
+            self.bridge_disarmed_since = None
+            return False
+        if not self.fresh("boards", 0.35):
+            self.bridge_disarmed_since = None
+            return False
+        boards = self.latest["boards"][1]
+        if len(boards) == 2 and all(int(b.get("armed", "0")) == 0 for b in boards.values()):
+            if self.bridge_disarmed_since is None:
+                self.bridge_disarmed_since = now
+            elif now - self.bridge_disarmed_since >= 0.5:
+                self.disarm("Drive bridge disarmed (wheel fault or safety stop)")
+                return True
+        else:
+            self.bridge_disarmed_since = None
+        return False
+
     def disarm(self, reason=""):
-        from rcl_interfaces.srv import SetParametersAtomically
-        from std_srvs.srv import SetBool
         with self.lock:
             self.armed = False
             self.force_armed = False
             self.navigating = False
+            self.turn180_active = False
+            self.turn180_done = False
             self.turn360_active = False
             self.nav_state = "IDLE"
             self.nav_cmd = (0., 0.)
+            self.manual_stick = (0., 0.)
+            self.manual_pivot_start = None
+            self.manual_pivot_sign = 1.0
+            self.base_pos_reached = False
+            self.nav_path = []
+            self.nav_path_index = 0
+            self.bridge_disarmed_since = None
             self.arm_cancelled = self.arm_pending
             self.request = (0., 0.)
             self.deadline = 0.
             if reason:
                 self.error = reason
-            if self.manual_client.service_is_ready():
+            # Immediately publish a zero TwistStamped so pi5_nav2_drive halts
+            # without waiting for the next 50 ms timer tick or async service reply.
+            self._publish_twist(0.0, 0.0)
+            if self.manual_client is not None and self.manual_client.service_is_ready():
+                from rcl_interfaces.srv import SetParametersAtomically
                 self.manual_client.call_async(SetParametersAtomically.Request())
-            elif self.enable_client.service_is_ready():
+            elif self.enable_client is not None and self.enable_client.service_is_ready():
+                from std_srvs.srv import SetBool
                 self.enable_client.call_async(SetBool.Request(data=False))
 
     def arm(self, wheel_rpm, pwm_limit, force=False):
@@ -609,42 +1212,66 @@ class State:
         with self.lock:
             if not self.armed:
                 raise ValueError("drive is disarmed")
-            self.request = joystick_command(x, y, self.wheel_rpm)
+            # Validate coordinates eagerly so invalid inputs still raise HTTP 400.
+            cmd = joystick_command(x, y, self.wheel_rpm)
+            self.manual_stick = (float(x), float(y))
+            if abs(x) < 0.78 or abs(y) > 0.25:
+                self.manual_pivot_start = None
+                self.manual_pivot_sign = 1.0
+                self.request = cmd
+            else:
+                now = time.monotonic()
+                if getattr(self, "manual_pivot_start", None) is None:
+                    self.manual_pivot_start = now
+                    self.manual_pivot_sign = 1.0
+                self.request = joystick_command(x, y, self.wheel_rpm, pivot_sign=self.manual_pivot_sign)
             self.deadline = time.monotonic() + DEADMAN_SECONDS
 
     def tick(self):
-        from geometry_msgs.msg import TwistStamped
         with self.lock:
             now = time.monotonic()
+            self._update_map_pose(now)
             if self.armed and self.navigating:
                 self.deadline = now + DEADMAN_SECONDS
-                target_vx, target_wz = self._compute_nav_cmd(now)
-                if self.armed and self.navigating:
-                    # Smooth 20 Hz low-pass filter on (vx, wz) for glide transitions.
-                    alpha = 0.30
-                    linear = alpha * target_vx + (1.0 - alpha) * self.nav_cmd[0]
-                    angular = alpha * target_wz + (1.0 - alpha) * self.nav_cmd[1]
-                    self.nav_cmd = (linear, angular)
-                else:
+                if self._sync_bridge_disarm(now):
                     linear, angular = (0., 0.)
-                    self.nav_cmd = (0., 0.)
+                else:
+                    target_vx, target_wz = self._compute_nav_cmd(now)
+                    if self.armed and self.navigating:
+                        linear, angular = self._filter_nav_cmd(target_vx, target_wz)
+                    else:
+                        linear, angular = (0., 0.)
+                        self.nav_cmd = (0., 0.)
             else:
                 if self.armed and now > self.deadline:
                     self.disarm("joystick heartbeat lost; disarmed")
                 if self.armed and (not self.fresh("odom", .35) or (not self.force_armed and not self.fresh("lidar", .35))):
                     self.disarm("sensor or odometry stale; disarmed")
-                linear, angular = self.request if self.armed else (0., 0.)
-        msg = TwistStamped()
-        msg.header.stamp = self.node.get_clock().now().to_msg()
-        msg.header.frame_id = "base_link"
-        msg.twist.linear.x, msg.twist.angular.z = linear, angular
-        self.publisher.publish(msg)
+                if self.armed:
+                    mx, my = getattr(self, "manual_stick", (0.0, 0.0))
+                    if abs(mx) >= 0.78 and abs(my) <= 0.25:
+                        pstart = getattr(self, "manual_pivot_start", None)
+                        psign = getattr(self, "manual_pivot_sign", 1.0)
+                        if pstart is None:
+                            pstart = now
+                            psign = 1.0
+                        elif now - pstart >= 0.40:
+                            psign *= -1.0
+                            pstart = now
+                        self.manual_pivot_start = pstart
+                        self.manual_pivot_sign = psign
+                        self.request = joystick_command(mx, my, self.wheel_rpm, pivot_sign=psign)
+                    linear, angular = self.request
+                else:
+                    linear, angular = (0., 0.)
+        self._publish_twist(linear, angular)
 
     def snapshot(self):
         with self.lock:
             now = time.monotonic()
             return {"armed": self.armed, "force_armed": self.force_armed, "arm_pending": self.arm_pending,
                     "navigating": self.navigating, "nav_state": self.nav_state, "nav_info": self.nav_info,
+                    "nav_path": [[x, y] for x, y in self.nav_path[self.nav_path_index:]] if self.navigating else [],
                     "wheel_rpm": self.wheel_rpm, "pwm_limit": self.pwm_limit, "error": self.error,
                     "goal": self.goal,
                     "streams": {k: {"age": round(now - t, 2), **data}
@@ -697,6 +1324,8 @@ def handler_for(state):
                 with state.lock:
                     image = state.frames.get("rgb" if "rgb" in path else "depth")
                 self.respond(200 if image else 503, image or b"camera not available", "image/jpeg" if image else "text/plain")
+            elif path == "/api/gesture":
+                self.respond(200, json.dumps(fetch_gesture_status()).encode(), "application/json")
             else:
                 self.respond(404, b"not found", "text/plain")
 
@@ -727,6 +1356,12 @@ def handler_for(state):
                     state.start_turn_360(data.get("direction", 1.0), data.get("seconds", 30.0))
                 elif path == "/api/goal/clear":
                     state.clear_goal()
+                elif path == "/api/return-to-base":
+                    state.return_to_base(data.get("seconds", 45.0))
+                elif path == "/api/lid":
+                    reply = send_lid_command(action=data.get("action"), angle=data.get("angle"))
+                    self.respond(200, json.dumps(reply).encode(), "application/json")
+                    return
                 else:
                     self.respond(404, b"not found", "text/plain")
                     return

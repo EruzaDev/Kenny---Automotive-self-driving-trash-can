@@ -678,8 +678,15 @@ class DifferentialDriveOdometry:
         left_distance_m: float,
         right_distance_m: float,
         timestamp_s: Optional[float] = None,
+        yaw_rate_rps: Optional[float] = None,
     ) -> OdometryPose:
-        """Update (x, y, theta) from cumulative left and right wheel distances in meters."""
+        """Update (x, y, theta) from cumulative left and right wheel distances in meters.
+
+        When ``yaw_rate_rps`` (from a validated IMU gyro Z) is supplied along with
+        a valid ``timestamp_s``, heading change ``d_theta`` is integrated from the
+        IMU instead of wheel encoder differentials so wheel skid during turns
+        cannot cause heading hallucination.
+        """
         if self._prev_left_m is None or self._prev_right_m is None:
             self._prev_left_m = left_distance_m
             self._prev_right_m = right_distance_m
@@ -693,8 +700,21 @@ class DifferentialDriveOdometry:
         self._prev_left_m = left_distance_m
         self._prev_right_m = right_distance_m
 
+        dt_s = (
+            timestamp_s - self._prev_time_s
+            if timestamp_s is not None and self._prev_time_s is not None
+            else 0.0
+        )
+
         d_center = 0.5 * (d_left + d_right)
-        d_theta = (d_right - d_left) / self.track_width_m
+        if yaw_rate_rps is not None and math.isfinite(yaw_rate_rps) and dt_s > 1e-6:
+            # Suppress tiny stationary gyro bias drift when wheels are completely stopped.
+            wheels_stopped = abs(d_left) < 1e-6 and abs(d_right) < 1e-6
+            effective_wz = 0.0 if (wheels_stopped and abs(yaw_rate_rps) < math.radians(1.0)) else yaw_rate_rps
+            d_theta = effective_wz * dt_s
+        else:
+            effective_wz = None
+            d_theta = (d_right - d_left) / self.track_width_m
         mid_theta = self.pose.theta_rad + 0.5 * d_theta
 
         self.pose.x_m += d_center * math.cos(mid_theta)
@@ -704,11 +724,9 @@ class DifferentialDriveOdometry:
         self.pose.left_distance_m = left_distance_m
         self.pose.right_distance_m = right_distance_m
 
-        if timestamp_s is not None and self._prev_time_s is not None:
-            dt_s = timestamp_s - self._prev_time_s
-            if dt_s > 1e-6:
-                self.pose.linear_mps = d_center / dt_s
-                self.pose.angular_rps = d_theta / dt_s
+        if dt_s > 1e-6:
+            self.pose.linear_mps = d_center / dt_s
+            self.pose.angular_rps = effective_wz if effective_wz is not None else (d_theta / dt_s)
         self._prev_time_s = timestamp_s
         return self.pose
 
@@ -717,12 +735,14 @@ class DifferentialDriveOdometry:
         left_ticks: float,
         right_ticks: float,
         timestamp_s: Optional[float] = None,
+        yaw_rate_rps: Optional[float] = None,
     ) -> OdometryPose:
         """Update (x, y, theta) from cumulative left and right encoder ticks."""
         return self.update_from_wheel_distances(
             self.ticks_to_meters(left_ticks),
             self.ticks_to_meters(right_ticks),
             timestamp_s=timestamp_s,
+            yaw_rate_rps=yaw_rate_rps,
         )
 
 

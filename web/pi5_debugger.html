@@ -366,6 +366,13 @@ footer{
           <div id="rgbEmpty" class="empty">Waiting for RGB frames…</div>
         </div>
         <div id="rgbCaption" class="muted" style="margin-top:6px">Waiting for RGB…</div>
+        <div id="gestureBar" style="margin-top:10px;padding:10px 12px;background:var(--well);border:1px solid var(--line);border-radius:11px;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px">
+          <span id="lidBadge" class="badge">Lid: Offline</span>
+          <span id="gestureReadout" class="muted mono" style="font-size:11px;flex:1;min-width:160px">Gesture controller not running</span>
+          <button id="openLidBtn" type="button" class="mini-btn" disabled>Open 60°</button>
+          <button id="closeLidBtn" type="button" class="mini-btn" disabled>Close 0°</button>
+          <button id="returnBaseBtn" type="button" class="mini-btn">Return to Base</button>
+        </div>
         <details id="depthPanel" open>
           <summary>Depth view · 0–4 m turbo scale <span id="depthBrief" class="muted" style="float:right">Waiting</span></summary>
           <div class="vision-frame">
@@ -394,9 +401,9 @@ footer{
           <div class="control-row">
             <label for="rpm">Wheel RPM limit (1–180)</label>
             <input id="rpm" type="number" min="1" max="180" step="1" value="60" inputmode="numeric" required style="width:86px">
-            <label for="pwm">PWM ceiling (max 190 · ESP32 limit)</label>
-            <input id="pwm" type="range" min="75" max="190" step="1" value="190">
-            <output id="pwmValue" class="chip" for="pwm">190</output>
+            <label for="pwm">PWM ceiling (max 255 · 150 run / 210 turn)</label>
+            <input id="pwm" type="range" min="75" max="255" step="1" value="255">
+            <output id="pwmValue" class="chip" for="pwm">255</output>
           </div>
           <div class="interlocks">
             <span id="intBridge" class="chip">Bridge: —</span>
@@ -495,7 +502,11 @@ function notice(text) { $('notice').textContent = text; }
 function stop() {
   controlChange++;
   held = false; stick = {x:0, y:0}; drawPad();
-  if (token) post('stop').catch(e => notice(e.message));
+  if (token) {
+    post('stop').catch(() => setTimeout(() => {
+      if (token) post('stop').catch(e => notice(e.message));
+    }, 100));
+  }
   armed = false;
   $('badge').textContent = 'DISARMED';
   $('badge').className = 'state-pill bad';
@@ -568,7 +579,7 @@ $('arm').addEventListener('click', async () => {
 });
 
 setInterval(async () => {
-  if (!armed || sending) return;
+  if (!armed || sending || latestData?.navigating) return;
   sending = true;
   try { await post('drive', held ? stick : {x:0, y:0}); }
   catch (e) { notice(e.message); stop(); }
@@ -747,13 +758,16 @@ async function refresh() {
     $('banner').className = 'banner' + (armed ? (data.navigating ? ' armed' : (data.force_armed ? ' warning' : ' armed')) : '');
     if (data.navigating && data.nav_info) {
       const ni = data.nav_info;
+      const mpuTag = ni.turn_skid
+        ? ' · ⚠ SKID (MPU)'
+        : (ni.mpu_validated ? ` · MPU ${ni.gyro_z_dps ?? 0}°/s` : '');
       const statusText = data.nav_state === 'TURN_360'
-        ? `360° MPU turn: ${ni.turn360_deg ?? 0}° / 360° · ${ni.source} · gyro ${ni.gyro_z_dps ?? 0}°/s`
+        ? `360° MPU turn: ${ni.turn360_deg ?? 0}° / 360° · ${ni.source} · gyro ${ni.gyro_z_dps ?? 0}°/s${ni.turn_skid ? ' · ⚠ SKID' : ''}`
         : data.nav_state === 'ARRIVAL_TURN_180'
-          ? `180° MPU turn: ${ni.turn180_deg ?? 0}° / 180° · ${ni.source} · dist ${ni.dist_m} m`
-          : `${data.nav_state} · ${ni.dist_m} m to goal · ${ni.source} err ${ni.err_deg}° · LiDAR ${ni.look_clear_m} m`;
+          ? `180° MPU turn: ${ni.turn180_deg ?? 0}° / 180° · ${ni.source} · dist ${ni.dist_m} m${mpuTag}`
+          : `${data.nav_state} · ${ni.dist_m} m to goal · ${ni.source} err ${ni.err_deg}° · LiDAR ${ni.look_clear_m} m${mpuTag}`;
       $('goalReadout').textContent = statusText;
-      $('goalReadout').className = 'chip ok';
+      $('goalReadout').className = ni.turn_skid ? 'chip bad' : 'chip ok';
       notice(`Navigating (${data.nav_state}): ${statusText}`);
     } else if (!pendingPin && data.goal && !data.navigating) {
       $('goalReadout').textContent = `Goal: (${data.goal.x.toFixed(2)}, ${data.goal.y.toFixed(2)}) m`;
@@ -898,9 +912,15 @@ function drawMapCanvas() {
     mapCtx.fillText(envMode === 'live' ? 'Waiting for live SLAM /map…' : 'No saved map loaded', cw / 2, ch / 2);
     return;
   }
-  // Draw Kenny's live MPU-fused pose (or wheel odom fallback) + look-ahead line.
+  // Draw Kenny's live SLAM map pose (falling back to IMU-fused only if IMU is live, else wheel odom).
+  const mapPose = latestData?.streams?.map_pose;
+  const imuLive = Boolean(latestData?.streams?.imu && latestData.streams.imu.age < 0.5);
   const fused = latestData?.streams?.fused;
-  const pose = (fused && fused.age < 0.5) ? fused : latestData?.streams?.odom;
+  const pose = (mapPose && mapPose.age < 0.5)
+    ? mapPose
+    : (imuLive && fused && fused.age < 0.5)
+      ? fused
+      : latestData?.streams?.odom;
   if (pose && mapMeta) {
     const pt = worldToCanvas(pose.x, pose.y);
     if (pt) {
@@ -922,6 +942,26 @@ function drawMapCanvas() {
       mapCtx.moveTo(10, 0); mapCtx.lineTo(-7, -6); mapCtx.lineTo(-4, 0); mapCtx.lineTo(-7, 6);
       mapCtx.closePath();
       mapCtx.fill(); mapCtx.stroke();
+      mapCtx.restore();
+    }
+  }
+  // Draw planned shortest A* path when navigating.
+  const navPath = latestData?.nav_path;
+  if (Array.isArray(navPath) && navPath.length && pose && mapMeta) {
+    const startPt = worldToCanvas(pose.x, pose.y);
+    if (startPt) {
+      mapCtx.save();
+      mapCtx.strokeStyle = '#00e5ff';
+      mapCtx.lineWidth = 2.5;
+      mapCtx.setLineDash([6, 4]);
+      mapCtx.beginPath();
+      mapCtx.moveTo(startPt[0], startPt[1]);
+      for (const wp of navPath) {
+        const pt = worldToCanvas(wp[0], wp[1]);
+        if (pt) mapCtx.lineTo(pt[0], pt[1]);
+      }
+      mapCtx.stroke();
+      mapCtx.setLineDash([]);
       mapCtx.restore();
     }
   }
@@ -1031,8 +1071,36 @@ function showMap() {
 }
 $('mapSelect').addEventListener('change', showMap);
 
-drawPad(); showPWM(); refresh(); images(); loadMaps();
+async function refreshGesture() {
+  try {
+    const res = await fetch('/api/gesture', {cache: 'no-store'});
+    const g = await res.json();
+    const available = Boolean(g.available);
+    const connected = Boolean(g.connected);
+    $('openLidBtn').disabled = !connected;
+    $('closeLidBtn').disabled = !connected;
+    if (!available) {
+      $('lidBadge').textContent = 'Lid: Offline';
+      $('lidBadge').className = 'badge';
+      $('gestureReadout').textContent = 'Gesture controller not running';
+      return;
+    }
+    const angle = g.angle != null ? `${g.angle}°` : '—';
+    $('lidBadge').textContent = connected ? `Lid: ${g.angle === 60 ? 'OPEN' : g.angle === 0 ? 'CLOSED' : angle} (${angle})` : 'Arduino: Disconnected';
+    $('lidBadge').className = connected ? (g.angle > 0 ? 'badge good' : 'badge') : 'badge bad';
+    const gest = g.stable_gesture || g.raw_gesture || 'none';
+    const conf = g.confidence ? ` ${(g.confidence * 100).toFixed(0)}%` : '';
+    const joint = g.joint_verified ? ' · joint✓' : '';
+    $('gestureReadout').textContent = `Gesture: ${gest}${conf}${joint} · ${g.hand_status || ''}${g.port ? ` · ${g.port}` : ''}`;
+  } catch (_) {}
+}
+$('openLidBtn').addEventListener('click', () => post('lid', {action: 'open'}).then(refreshGesture).catch(e => notice(e.message)));
+$('closeLidBtn').addEventListener('click', () => post('lid', {action: 'close'}).then(refreshGesture).catch(e => notice(e.message)));
+$('returnBaseBtn').addEventListener('click', () => post('return-to-base', {seconds: 45}).then(() => notice('Returning to base (0.00, 0.00)…')).catch(e => notice(e.message)));
+
+drawPad(); showPWM(); refresh(); refreshGesture(); images(); loadMaps();
 setInterval(refresh, 300);
+setInterval(refreshGesture, 700);
 setInterval(images, 450);
 </script>
 </body>

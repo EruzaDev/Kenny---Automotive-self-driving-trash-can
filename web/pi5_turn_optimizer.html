@@ -1,0 +1,1503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Kenny Turn-in-Place Optimizer</title>
+<style>
+  :root {
+    --bg: #0b1215;
+    --panel: #121d22;
+    --panel-2: #17262c;
+    --border: #253841;
+    --text: #e8f1f5;
+    --muted: #8ea6b2;
+    --emerald: #10b981;
+    --emerald-dim: rgba(16, 185, 129, 0.16);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.16);
+    --red: #ef4444;
+    --red-dim: rgba(239, 68, 68, 0.18);
+    --sky: #38bdf8;
+    --purple: #a78bfa;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.4;
+    -webkit-tap-highlight-color: transparent;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    background: rgba(11, 18, 21, 0.94);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .badge.live { color: var(--emerald); border-color: rgba(16,185,129,0.45); background: var(--emerald-dim); }
+  .badge.sim { color: var(--amber); border-color: rgba(245,158,11,0.45); background: var(--amber-dim); }
+  .badge.err { color: var(--red); border-color: rgba(239,68,68,0.5); background: var(--red-dim); }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%; background: currentColor;
+  }
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.85rem;
+    transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+    user-select: none;
+  }
+  button:hover { border-color: #3b5866; background: #1d3038; }
+  button:active { transform: scale(0.97); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+  button.primary {
+    background: var(--emerald);
+    color: #052016;
+    border-color: var(--emerald);
+  }
+  button.primary:hover { background: #34d399; }
+  button.warn {
+    background: var(--amber);
+    color: #1f1300;
+    border-color: #fbbf24;
+  }
+  button.warn:hover:not(:disabled) { background: #fbbf24; }
+  button.warn.armed {
+    background: var(--amber-dim);
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.55);
+  }
+  button.secondary {
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--sky);
+    border-color: rgba(56, 189, 248, 0.4);
+  }
+  button.estop {
+    background: var(--red);
+    color: #fff;
+    border-color: #f87171;
+    font-size: 0.92rem;
+    padding: 9px 18px;
+    letter-spacing: 0.04em;
+    box-shadow: 0 0 18px rgba(239, 68, 68, 0.35);
+  }
+  button.estop:hover { background: #dc2626; }
+  button.hold-btn {
+    flex: 1;
+    padding: 14px 12px;
+    font-size: 0.95rem;
+    background: var(--panel-2);
+    border: 1px solid #35505c;
+    touch-action: none;
+  }
+  button.hold-btn.active {
+    background: var(--emerald);
+    color: #052016;
+    border-color: #34d399;
+    box-shadow: 0 0 16px rgba(16,185,129,0.35);
+  }
+  main {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 14px;
+    display: grid;
+    grid-template-columns: minmax(320px, 1.05fr) minmax(340px, 1.15fr);
+    gap: 14px;
+  }
+  @media (max-width: 920px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.88rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .notice-bar {
+    display: none;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 0.82rem;
+    background: var(--amber-dim);
+    border: 1px solid rgba(245,158,11,0.45);
+    color: #fde68a;
+  }
+  .notice-bar.show { display: block; }
+  .viz-row {
+    display: grid;
+    grid-template-columns: 230px 1fr;
+    gap: 12px;
+    align-items: center;
+  }
+  @media (max-width: 560px) {
+    .viz-row { grid-template-columns: 1fr; }
+  }
+  canvas {
+    width: 100%;
+    display: block;
+    background: #091013;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  #robotCanvas { max-width: 230px; height: 230px; margin: 0 auto; }
+  #chartCanvas { height: 180px; }
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+  .stat {
+    background: #0d161a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .stat .k { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
+  .stat .v { font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .wheel-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .wheel-box {
+    background: #0d161a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 8px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .wheel-box .w-name { font-size: 0.72rem; color: var(--muted); font-weight: 700; }
+  .wheel-box .w-rpm { font-size: 0.98rem; font-weight: 700; }
+  .wheel-box .w-pwm { font-size: 0.74rem; color: var(--sky); }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+    padding: 6px 12px;
+  }
+  .tab-btn.active {
+    background: var(--emerald-dim);
+    border-color: rgba(16,185,129,0.45);
+    color: var(--emerald);
+  }
+  .tab-pane { display: none; flex-direction: column; gap: 12px; }
+  .tab-pane.active { display: flex; }
+  .quick-angles {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .slider-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px 14px;
+  }
+  @media (max-width: 560px) {
+    .slider-grid { grid-template-columns: 1fr; }
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .field label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .field label strong {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--emerald);
+    cursor: pointer;
+  }
+  input[type="number"], input[type="text"], select {
+    background: #0d161a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font: inherit;
+    font-size: 0.86rem;
+  }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .history-card { grid-column: 1 / -1; }
+  .history-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 10px;
+  }
+  .run-item {
+    background: #0d161a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .run-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .score-pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 800;
+  }
+  .score-hi { background: var(--emerald-dim); color: var(--emerald); }
+  .score-mid { background: var(--amber-dim); color: var(--amber); }
+  .score-lo { background: var(--red-dim); color: var(--red); }
+  .run-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    font-size: 0.78rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .run-metrics b { color: var(--text); }
+  .hints {
+    margin: 2px 0 0;
+    padding-left: 16px;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+  }
+  .breakaway-box {
+    background: #0d161a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    font-size: 0.84rem;
+  }
+  .preset-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    background: #0d161a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 0.74rem;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Kenny Turn-in-Place Optimizer</h1>
+    <span id="rigBadge" class="badge sim"><span class="dot"></span><span id="rigText">Connecting…</span></span>
+    <span id="armBadge" class="badge err"><span class="dot"></span><span id="armText">DISARMED</span></span>
+    <span id="imuBadge" class="badge"><span class="dot"></span><span id="imuText">IMU: --</span></span>
+  </div>
+  <div class="header-actions">
+    <button id="toggleRigBtn" title="Switch between live ESP32 hardware and simulation">Switch Mode</button>
+    <button id="calImuBtn" title="Measure stationary gyro bias (keep Kenny still)">Calibrate IMU</button>
+    <button id="forceArmBtn" class="warn" title="Force arm both motor controllers immediately at zero PWM">Force Arm</button>
+    <button id="estopBtn" class="estop">E-STOP (Space)</button>
+  </div>
+</header>
+
+<main>
+  <!-- Left Column: Live Robot Visualization + Telemetry Chart + Dead-Man Hold -->
+  <section class="card">
+    <div class="card-title">
+      <span>Live Chassis &amp; Telemetry</span>
+      <span id="jobLabel" style="color: var(--emerald);">Idle</span>
+    </div>
+    <div id="noticeBar" class="notice-bar"></div>
+
+    <div class="viz-row">
+      <canvas id="robotCanvas" width="230" height="230"></canvas>
+      <div class="stat-grid">
+        <div class="stat">
+          <div class="k">Yaw (Active)</div>
+          <div class="v" id="statYaw">0.0°</div>
+        </div>
+        <div class="stat">
+          <div class="k">Encoder Yaw</div>
+          <div class="v" id="statEncYaw">0.0°</div>
+        </div>
+        <div class="stat">
+          <div class="k">Yaw Rate</div>
+          <div class="v" id="statRate">0.0 °/s</div>
+        </div>
+        <div class="stat">
+          <div class="k">L / R Balance</div>
+          <div class="v" id="statBalance">--</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="wheel-grid">
+      <div class="wheel-box"><div class="w-name">LF</div><div class="w-rpm" id="rpmLF">0.0</div><div class="w-pwm" id="pwmLF">PWM 0</div></div>
+      <div class="wheel-box"><div class="w-name">RF</div><div class="w-rpm" id="rpmRF">0.0</div><div class="w-pwm" id="pwmRF">PWM 0</div></div>
+      <div class="wheel-box"><div class="w-name">LR</div><div class="w-rpm" id="rpmLR">0.0</div><div class="w-pwm" id="pwmLR">PWM 0</div></div>
+      <div class="wheel-box"><div class="w-name">RR</div><div class="w-rpm" id="rpmRR">0.0</div><div class="w-pwm" id="pwmRR">PWM 0</div></div>
+    </div>
+
+    <div>
+      <div class="legend" style="margin-bottom: 6px;">
+        <span><i class="swatch" style="background:#38bdf8;"></i>Yaw Rate (°/s)</span>
+        <span><i class="swatch" style="background:#10b981;"></i>Left Avg RPM (max 333)</span>
+        <span><i class="swatch" style="background:#f59e0b;"></i>Right Avg RPM (max 333)</span>
+      </div>
+      <canvas id="chartCanvas" width="560" height="180"></canvas>
+    </div>
+
+    <div class="row">
+      <button id="holdCCW" class="hold-btn">↺ HOLD CCW</button>
+      <button id="holdFWD" class="hold-btn">▲ HOLD FWD (Both)</button>
+      <button id="holdCW" class="hold-btn">↻ HOLD CW</button>
+    </div>
+  </section>
+
+  <!-- Right Column: Tuning Controls -->
+  <section class="card">
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="pwm">PWM Sliders</button>
+      <button class="tab-btn" data-tab="angle">Angle Turn</button>
+      <button class="tab-btn" data-tab="calibrate">Auto-Calibrate</button>
+      <button class="tab-btn" data-tab="presets">Presets &amp; Export</button>
+    </div>
+
+    <!-- Tab 1 (Default): Direct PWM Sliders + Live Continuous Spin -->
+    <div id="tab-pwm" class="tab-pane active">
+      <div class="row">
+        <button id="liveFwdBtn" class="primary" style="flex:1.1;" onclick="startLiveSpin(3)">▲ Forward Both</button>
+        <button id="liveDirectBtn" class="secondary" style="flex:1.1;" onclick="startLiveSpin(2)">▶ Direct Wheels</button>
+        <button id="liveCCWBtn" class="secondary" style="flex:0.9;" onclick="startLiveSpin(1)">↺ Spin CCW</button>
+        <button id="liveCWBtn" class="secondary" style="flex:0.9;" onclick="startLiveSpin(-1)">↻ Spin CW</button>
+        <button class="estop" style="padding:8px 14px;" onclick="estop()">■ STOP</button>
+      </div>
+      <div style="font-size:0.78rem; color:var(--muted); margin-top:-4px;">
+        <b>▲ Forward Both</b> drives both left &amp; right sides forward together; adjust the <b>Both-Sides PWM</b> slider or individual wheels live while running (auto-stops after 20s idle, or Space).
+      </div>
+
+      <div style="background:#0d161a; border:1px solid rgba(16,185,129,0.35); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:8px;">
+        <div class="field">
+          <label>
+            <span style="font-weight:700; color:var(--emerald);">Forward Both — Master PWM (0 to 255)</span>
+            <span>
+              <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeBothPwm(-10)">-10</button>
+              <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeBothPwm(-5)">-5</button>
+              <strong id="v_both_pwm" style="display:inline-block; min-width:34px; text-align:center;">140</strong>
+              <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeBothPwm(5)">+5</button>
+              <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeBothPwm(10)">+10</button>
+            </span>
+          </label>
+          <input id="both_pwm" type="range" min="0" max="255" step="1" value="140" />
+        </div>
+      </div>
+
+      <div style="background:#0d161a; border:1px solid rgba(56,189,248,0.38); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:9px;">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:0.82rem; font-weight:700; color:var(--sky);">Curve / L-Turn Differential (Left % vs Right %)</span>
+          <span id="curveReadout" style="font-size:0.78rem; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums;">L: 100% (210) · R: 100% (210)</span>
+        </div>
+
+        <div class="slider-grid">
+          <div class="field">
+            <label>
+              <span>Base Speed PWM (0–255)</span>
+              <span>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeCurveBase(-10)">-10</button>
+                <strong id="v_curve_base" style="display:inline-block; min-width:34px; text-align:center;">210</strong>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudgeCurveBase(10)">+10</button>
+              </span>
+            </label>
+            <input id="curve_base" type="range" min="0" max="255" step="1" value="210" />
+          </div>
+
+          <div class="field">
+            <label>
+              <span>Curve Steer (-100 L · 0 Str · +100 R)</span>
+              <strong id="v_curve_steer">0%</strong>
+            </label>
+            <input id="curve_steer" type="range" min="-100" max="100" step="5" value="0" />
+          </div>
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px;">
+          <button onclick="applyCurveRatio(-100, 100)" style="padding:6px 6px; font-size:0.74rem;">↺ Spin L (-100/100)</button>
+          <button onclick="applyCurveRatio(100, 100)" style="padding:6px 6px; font-size:0.74rem;">▲ Straight (100/100)</button>
+          <button onclick="applyCurveRatio(100, -100)" style="padding:6px 6px; font-size:0.74rem;">↻ Spin R (100/-100)</button>
+          <button onclick="applyCurveRatio(0, 100)" style="padding:6px 6px; font-size:0.74rem;">↰ Tight L (0/100)</button>
+          <button onclick="applyCurveRatio(30, 100)" style="padding:6px 6px; font-size:0.74rem;">↖ Sharp L (30/100)</button>
+          <button onclick="applyCurveRatio(60, 100)" style="padding:6px 6px; font-size:0.74rem;">↖ Gentle L (60/100)</button>
+          <button onclick="applyCurveRatio(100, 0)" style="padding:6px 6px; font-size:0.74rem;">↱ Tight R (100/0)</button>
+          <button onclick="applyCurveRatio(100, 30)" style="padding:6px 6px; font-size:0.74rem;">↗ Sharp R (100/30)</button>
+          <button onclick="applyCurveRatio(100, 60)" style="padding:6px 6px; font-size:0.74rem;">↗ Gentle R (100/60)</button>
+        </div>
+
+        <div class="row">
+          <button class="primary" style="flex:1;" onclick="startLiveSpin(2)">▶ Run Curve (Live)</button>
+          <button id="holdCurve" class="hold-btn" style="padding:9px 10px; font-size:0.84rem;">HOLD CURVE</button>
+          <button class="secondary" style="flex:0.9;" onclick="runOpenLoop(2)">Timed Curve</button>
+        </div>
+      </div>
+
+      <div style="background:#0d161a; border:1px solid var(--border); border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:10px;">
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:0.82rem; font-weight:700; color:var(--emerald);">Independent Wheel Spin (-255 to +255)</span>
+          <div class="row" style="gap:8px;">
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.78rem; color:var(--text); cursor:pointer;">
+              <input id="lockAll" type="checkbox" /> Lock All 4
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.78rem; color:var(--text); cursor:pointer;">
+              <input id="lockSides" type="checkbox" /> Lock Sides
+            </label>
+          </div>
+        </div>
+        <div class="row" style="gap:6px;">
+          <button onclick="applyWheelPattern('fwd')" style="padding:4px 9px; font-size:0.74rem;">▲ All Fwd</button>
+          <button onclick="applyWheelPattern('rev')" style="padding:4px 9px; font-size:0.74rem;">▼ All Rev</button>
+          <button onclick="applyWheelPattern('ccw')" style="padding:4px 9px; font-size:0.74rem;">↺ CCW Pattern</button>
+          <button onclick="applyWheelPattern('cw')" style="padding:4px 9px; font-size:0.74rem;">↻ CW Pattern</button>
+          <button onclick="setAllWheelPwm(0)" style="padding:4px 9px; font-size:0.74rem;">Zero All</button>
+        </div>
+
+        <div class="slider-grid">
+          <div class="field">
+            <label>
+              <span>Left Front (LF)</span>
+              <span>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="flipWheel('pwm_lf')" title="Reverse this wheel">±</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_lf', -5)">-5</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="setWheelPwm('pwm_lf', 0)">0</button>
+                <strong id="v_pwm_lf" style="display:inline-block; min-width:34px; text-align:center;">0</strong>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_lf', 5)">+5</button>
+              </span>
+            </label>
+            <input id="pwm_lf" type="range" min="-255" max="255" step="1" value="66" />
+          </div>
+
+          <div class="field">
+            <label>
+              <span>Right Front (RF)</span>
+              <span>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="flipWheel('pwm_rf')" title="Reverse this wheel">±</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_rf', -5)">-5</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="setWheelPwm('pwm_rf', 0)">0</button>
+                <strong id="v_pwm_rf" style="display:inline-block; min-width:34px; text-align:center;">0</strong>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_rf', 5)">+5</button>
+              </span>
+            </label>
+            <input id="pwm_rf" type="range" min="-255" max="255" step="1" value="52" />
+          </div>
+
+          <div class="field">
+            <label>
+              <span>Left Rear (LR)</span>
+              <span>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="flipWheel('pwm_lr')" title="Reverse this wheel">±</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_lr', -5)">-5</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="setWheelPwm('pwm_lr', 0)">0</button>
+                <strong id="v_pwm_lr" style="display:inline-block; min-width:34px; text-align:center;">0</strong>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_lr', 5)">+5</button>
+              </span>
+            </label>
+            <input id="pwm_lr" type="range" min="-255" max="255" step="1" value="63" />
+          </div>
+
+          <div class="field">
+            <label>
+              <span>Right Rear (RR)</span>
+              <span>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="flipWheel('pwm_rr')" title="Reverse this wheel">±</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_rr', -5)">-5</button>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="setWheelPwm('pwm_rr', 0)">0</button>
+                <strong id="v_pwm_rr" style="display:inline-block; min-width:34px; text-align:center;">0</strong>
+                <button style="padding:2px 6px; font-size:0.72rem;" onclick="nudge('pwm_rr', 5)">+5</button>
+              </span>
+            </label>
+            <input id="pwm_rr" type="range" min="-255" max="255" step="1" value="64" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card-title" style="margin-top:2px;"><span>Breakaway Kick, Ramp &amp; Timed Pulse</span></div>
+      <div class="slider-grid">
+        <div class="field">
+          <label>Breakaway Kick PWM <strong id="v_kick_pwm">28</strong></label>
+          <input id="kick_pwm" type="range" min="0" max="60" step="1" value="28" />
+        </div>
+        <div class="field">
+          <label>Kick Duration (ms) <strong id="v_kick_ms">120</strong></label>
+          <input id="kick_ms" type="range" min="0" max="350" step="10" value="120" />
+        </div>
+        <div class="field">
+          <label>Ramp Up (ms) <strong id="v_ramp_up_ms">140</strong></label>
+          <input id="ramp_up_ms" type="range" min="0" max="600" step="20" value="140" />
+        </div>
+        <div class="field">
+          <label>Ramp Down (ms) <strong id="v_ramp_down_ms">140</strong></label>
+          <input id="ramp_down_ms" type="range" min="0" max="600" step="20" value="140" />
+        </div>
+        <div class="field">
+          <label>Timed Pulse Duration (s) <strong id="v_duration_s">1.20</strong></label>
+          <input id="duration_s" type="range" min="0.2" max="5.0" step="0.1" value="1.2" />
+        </div>
+        <div class="field">
+          <label>Max PWM Safety Cap <strong id="v_max_pwm">255</strong></label>
+          <input id="max_pwm" type="range" min="80" max="255" step="1" value="255" />
+        </div>
+      </div>
+      <div class="row">
+        <button class="secondary" style="flex:1;" onclick="runOpenLoop(1)">↺ Timed Pulse CCW</button>
+        <button class="primary" style="flex:1;" onclick="runOpenLoop(3)">▲ Timed Pulse Fwd</button>
+        <button class="secondary" style="flex:1;" onclick="runOpenLoop(-1)">↻ Timed Pulse CW</button>
+      </div>
+    </div>
+
+    <!-- Tab 2: Closed-Loop Angle Turn -->
+    <div id="tab-angle" class="tab-pane">
+      <div class="quick-angles">
+        <button class="secondary" onclick="runAngle(-180)">-180° ↻</button>
+        <button class="secondary" onclick="runAngle(-90)">-90° ↻</button>
+        <button class="secondary" onclick="runAngle(-45)">-45° ↻</button>
+        <button class="secondary" onclick="runAngle(45)">+45° ↺</button>
+        <button class="secondary" onclick="runAngle(90)">+90° ↺</button>
+        <button class="secondary" onclick="runAngle(180)">+180° ↺</button>
+        <button class="secondary" onclick="runAngle(360)">+360° ↺</button>
+        <button class="primary" onclick="runAngle(parseFloat($('target_deg').value))">Run Custom</button>
+      </div>
+
+      <div class="row">
+        <label style="font-size:0.82rem; color:var(--muted);">Custom Angle (°):</label>
+        <input id="target_deg" type="number" min="-360" max="360" step="5" value="90" style="width:90px;" />
+        <label style="font-size:0.82rem; color:var(--muted); margin-left:8px;">Feedback:</label>
+        <select id="feedback_source">
+          <option value="auto">Auto (IMU if live)</option>
+          <option value="imu">IMU Gyro Only</option>
+          <option value="encoder">Encoders Only</option>
+        </select>
+      </div>
+
+      <div class="slider-grid">
+        <div class="field">
+          <label>Kp Yaw Gain <strong id="v_kp_yaw">1.35</strong></label>
+          <input id="kp_yaw" type="range" min="0.3" max="4.5" step="0.05" value="1.35" />
+        </div>
+        <div class="field">
+          <label>Kd Yaw Damping <strong id="v_kd_yaw">0.22</strong></label>
+          <input id="kd_yaw" type="range" min="0.0" max="1.2" step="0.02" value="0.22" />
+        </div>
+        <div class="field">
+          <label>Min Turn PWM (Stiction Floor) <strong id="v_min_turn_pwm">122</strong></label>
+          <input id="min_turn_pwm" type="range" min="70" max="255" step="1" value="122" />
+        </div>
+        <div class="field">
+          <label>Brake Band (°) <strong id="v_brake_band_deg">12</strong></label>
+          <input id="brake_band_deg" type="range" min="3" max="45" step="1" value="12" />
+        </div>
+        <div class="field">
+          <label>Stop Tolerance (°) <strong id="v_stop_tolerance_deg">2.5</strong></label>
+          <input id="stop_tolerance_deg" type="range" min="0.5" max="10" step="0.5" value="2.5" />
+        </div>
+        <div class="field">
+          <label>Left / Right Bias (+ boosts R) <strong id="v_left_right_bias">0</strong></label>
+          <input id="left_right_bias" type="range" min="-30" max="30" step="1" value="0" />
+        </div>
+        <div class="field">
+          <label>Front / Rear Bias (+ boosts F) <strong id="v_front_rear_bias">0</strong></label>
+          <input id="front_rear_bias" type="range" min="-30" max="30" step="1" value="0" />
+        </div>
+        <div class="field">
+          <label>Scrub Factor (Track ×) <strong id="v_scrub_factor">1.45</strong></label>
+          <input id="scrub_factor" type="range" min="0.90" max="2.80" step="0.02" value="1.45" />
+        </div>
+        <div class="field">
+          <label>Turn Timeout (s) <strong id="v_timeout_s">6.0</strong></label>
+          <input id="timeout_s" type="range" min="1.5" max="12.0" step="0.5" value="6.0" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Auto-Calibrate -->
+    <div id="tab-calibrate" class="tab-pane">
+      <div class="breakaway-box">
+        <div style="font-weight:700; margin-bottom:6px;">1. 4-Wheel Breakaway Friction Finder</div>
+        <p style="margin:0 0 10px; color:var(--muted); font-size:0.8rem;">
+          Gradually ramps opposite-side PWM from 60 to Max PWM in 5-PWM steps until every wheel breaks static friction (&gt;3 RPM). Stops automatically as soon as all 4 wheels release.
+        </p>
+        <div class="row" style="margin-bottom:10px;">
+          <button class="primary" onclick="runBreakaway(1)">Sweep Breakaway CCW ↺</button>
+          <button class="secondary" onclick="runBreakaway(-1)">Sweep Breakaway CW ↻</button>
+        </div>
+        <div id="breakawayResult" style="color:var(--muted);">No breakaway sweep run yet.</div>
+      </div>
+
+      <div class="breakaway-box">
+        <div style="font-weight:700; margin-bottom:6px;">2. Skid-Steer Scrub Factor Calibration</div>
+        <p style="margin:0 0 8px; color:var(--muted); font-size:0.8rem;">
+          On a 4-wheel skid-steer chassis, tires scrub sideways during in-place turns, so encoders overestimate rotation compared to real yaw. Run any 90° or 180° turn with IMU active (or measure the real angle on the floor) to calibrate your Scrub Factor.
+        </p>
+        <div class="row">
+          <input id="manualRealDeg" type="number" placeholder="Measured real ° (e.g. 90)" style="width:190px;" />
+          <button onclick="applyManualScrub()">Compute from Last Encoder Yaw</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 4: Presets & Export -->
+    <div id="tab-presets" class="tab-pane">
+      <div class="row">
+        <input id="presetName" type="text" placeholder="Preset name (e.g. Tile 90deg)" style="flex:1;" />
+        <button class="primary" onclick="savePreset()">Save Preset</button>
+        <button onclick="copyConfig()">Copy JSON</button>
+      </div>
+      <div id="presetList" style="display:flex; flex-direction:column; gap:8px;"></div>
+    </div>
+  </section>
+
+  <!-- Bottom Full-Width: Run History & Tuning Diagnostics -->
+  <section class="card history-card">
+    <div class="card-title">
+      <span>Turn Test History &amp; Tuning Diagnostics</span>
+      <button onclick="clearHistory()" style="padding:4px 10px; font-size:0.76rem;">Clear History</button>
+    </div>
+    <div id="historyList" class="history-list">
+      <div style="color:var(--muted); font-size:0.84rem;">Run an Angle Turn or Open-Loop test above to see scored turn metrics and tuning suggestions.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+const WHEEL_PWM_KEYS = ["pwm_lf", "pwm_rf", "pwm_lr", "pwm_rr"];
+const SLIDER_KEYS = [
+  "kp_yaw", "kd_yaw", "min_turn_pwm", "max_pwm", "kick_pwm", "kick_ms",
+  "brake_band_deg", "stop_tolerance_deg", "left_right_bias", "front_rear_bias",
+  "scrub_factor", "timeout_s", "pwm_lf", "pwm_rf", "pwm_lr", "pwm_rr",
+  "duration_s", "ramp_up_ms", "ramp_down_ms"
+];
+
+let appState = null;
+let chartHistory = [];
+let holdTimer = null;
+let holdDirection = 0;
+
+function readParamsFromUI() {
+  const p = {
+    target_deg: parseFloat($("target_deg").value) || 90,
+    feedback_source: $("feedback_source").value || "auto",
+    trim_lr: 0, trim_lf: 0, trim_rf: 0, trim_rr: 0,
+  };
+  for (const k of SLIDER_KEYS) {
+    const el = $(k);
+    if (el) p[k] = parseFloat(el.value);
+  }
+  p.left_pwm = Math.round(0.5 * ((p.pwm_lf || 0) + (p.pwm_lr || 0)));
+  p.right_pwm = Math.round(0.5 * ((p.pwm_rf || 0) + (p.pwm_rr || 0)));
+  return p;
+}
+
+function applyParamsToUI(p) {
+  if (!p) return;
+  if (p.target_deg !== undefined) $("target_deg").value = p.target_deg;
+  if (p.feedback_source) $("feedback_source").value = p.feedback_source;
+  const derived = {
+    pwm_lf: p.pwm_lf ?? Math.max(0, Math.min(255, (p.left_pwm ?? 150) + (p.trim_lf ?? 0))),
+    pwm_lr: p.pwm_lr ?? Math.max(0, Math.min(255, (p.left_pwm ?? 150) + (p.trim_lr ?? 0))),
+    pwm_rf: p.pwm_rf ?? Math.max(0, Math.min(255, (p.right_pwm ?? 150) + (p.trim_rf ?? 0))),
+    pwm_rr: p.pwm_rr ?? Math.max(0, Math.min(255, (p.right_pwm ?? 150) + (p.trim_rr ?? 0))),
+  };
+  const merged = { ...p, ...derived };
+  for (const k of SLIDER_KEYS) {
+    if (merged[k] !== undefined && merged[k] !== null && $(k)) {
+      $(k).value = merged[k];
+      updateSliderLabel(k);
+    }
+  }
+  syncBothPwmSliderFromWheels();
+}
+
+function syncBothPwmSliderFromWheels() {
+  const el = $("both_pwm");
+  if (!el) return;
+  const mags = WHEEL_PWM_KEYS.map((k) => Math.abs(parseFloat($(k)?.value || 0)));
+  const avg = Math.round(mags.reduce((a, b) => a + b, 0) / mags.length);
+  el.value = avg;
+  if ($("v_both_pwm")) $("v_both_pwm").textContent = String(avg);
+}
+
+function setBothForwardPwm(val) {
+  const clamped = Math.max(0, Math.min(255, Math.round(val)));
+  if ($("both_pwm")) $("both_pwm").value = clamped;
+  if ($("v_both_pwm")) $("v_both_pwm").textContent = String(clamped);
+  for (const k of WHEEL_PWM_KEYS) {
+    if ($(k)) {
+      $(k).value = clamped;
+      updateSliderLabel(k);
+    }
+  }
+  pushLiveParamsThrottled();
+}
+
+function nudgeBothPwm(delta) {
+  const cur = parseFloat($("both_pwm")?.value || 0);
+  setBothForwardPwm(cur + delta);
+}
+
+function syncWheelLocks(changedKey, value) {
+  if (!WHEEL_PWM_KEYS.includes(changedKey)) return;
+  if ($("lockAll") && $("lockAll").checked) {
+    for (const k of WHEEL_PWM_KEYS) {
+      if (k !== changedKey && $(k)) {
+        $(k).value = value;
+        updateSliderLabel(k);
+      }
+    }
+  } else if ($("lockSides") && $("lockSides").checked) {
+    const pair = { pwm_lf: "pwm_lr", pwm_lr: "pwm_lf", pwm_rf: "pwm_rr", pwm_rr: "pwm_rf" }[changedKey];
+    if (pair && $(pair)) {
+      $(pair).value = value;
+      updateSliderLabel(pair);
+    }
+  }
+}
+
+function setWheelPwm(key, val) {
+  const el = $(key);
+  if (!el) return;
+  el.value = val;
+  updateSliderLabel(key);
+  syncWheelLocks(key, val);
+  pushLiveParamsThrottled();
+}
+
+function flipWheel(key) {
+  const el = $(key);
+  if (!el) return;
+  const next = -parseFloat(el.value || 0);
+  el.value = next;
+  updateSliderLabel(key);
+  syncWheelLocks(key, next);
+  pushLiveParamsThrottled();
+}
+
+function applyWheelPattern(pattern) {
+  const curMag = (k) => {
+    const v = Math.abs(parseFloat($(k).value || 0));
+    return v >= 10 ? v : 70;
+  };
+  const signs = {
+    fwd: { pwm_lf: 1, pwm_lr: 1, pwm_rf: 1, pwm_rr: 1 },
+    rev: { pwm_lf: -1, pwm_lr: -1, pwm_rf: -1, pwm_rr: -1 },
+    ccw: { pwm_lf: -1, pwm_lr: -1, pwm_rf: 1, pwm_rr: 1 },
+    cw:  { pwm_lf: 1, pwm_lr: 1, pwm_rf: -1, pwm_rr: -1 },
+  }[pattern];
+  if (!signs) return;
+  for (const k of WHEEL_PWM_KEYS) {
+    $(k).value = signs[k] * curMag(k);
+    updateSliderLabel(k);
+  }
+  pushLiveParamsThrottled();
+}
+
+function setAllWheelPwm(val) {
+  for (const k of WHEEL_PWM_KEYS) {
+    if ($(k)) {
+      $(k).value = val;
+      updateSliderLabel(k);
+    }
+  }
+  syncBothPwmSliderFromWheels();
+  pushLiveParamsThrottled();
+}
+
+if ($("both_pwm")) {
+  $("both_pwm").addEventListener("input", () => {
+    setBothForwardPwm(parseFloat($("both_pwm").value || 0));
+  });
+}
+
+let curveLeftPct = 100;
+let curveRightPct = 100;
+
+function applyCurveRatio(leftPct, rightPct, push = true) {
+  curveLeftPct = Math.max(-100, Math.min(100, Math.round(leftPct)));
+  curveRightPct = Math.max(-100, Math.min(100, Math.round(rightPct)));
+  const base = Math.max(0, Math.min(255, Math.round(parseFloat($("curve_base")?.value || 210))));
+  const lPwm = Math.round((base * curveLeftPct) / 100);
+  const rPwm = Math.round((base * curveRightPct) / 100);
+
+  if ($("v_curve_base")) $("v_curve_base").textContent = String(base);
+  if ($("curveReadout")) {
+    $("curveReadout").textContent = `L: ${curveLeftPct}% (${lPwm}) · R: ${curveRightPct}% (${rPwm})`;
+  }
+  // Sync steer slider when one side is 100%
+  if ($("curve_steer")) {
+    let steer = 0;
+    if (curveRightPct === 100 && curveLeftPct <= 100) steer = Math.round((curveLeftPct - 100) / 2);
+    else if (curveLeftPct === 100 && curveRightPct <= 100) steer = Math.round((100 - curveRightPct) / 2);
+    $("curve_steer").value = steer;
+    if ($("v_curve_steer")) $("v_curve_steer").textContent = `${steer > 0 ? "+" : ""}${steer}%`;
+  }
+
+  for (const k of ["pwm_lf", "pwm_lr"]) {
+    if ($(k)) { $(k).value = lPwm; updateSliderLabel(k); }
+  }
+  for (const k of ["pwm_rf", "pwm_rr"]) {
+    if ($(k)) { $(k).value = rPwm; updateSliderLabel(k); }
+  }
+  syncBothPwmSliderFromWheels();
+  if (push) pushLiveParamsThrottled();
+}
+
+function applyCurveFromSteer(steer) {
+  const s = Math.max(-100, Math.min(100, Math.round(steer)));
+  if (s < 0) applyCurveRatio(100 + 2 * s, 100);
+  else if (s > 0) applyCurveRatio(100, 100 - 2 * s);
+  else applyCurveRatio(100, 100);
+}
+
+function nudgeCurveBase(delta) {
+  const el = $("curve_base");
+  if (!el) return;
+  el.value = Math.max(0, Math.min(255, Math.round(parseFloat(el.value || 210) + delta)));
+  applyCurveRatio(curveLeftPct, curveRightPct);
+}
+
+if ($("curve_base")) {
+  $("curve_base").addEventListener("input", () => {
+    applyCurveRatio(curveLeftPct, curveRightPct);
+  });
+}
+if ($("curve_steer")) {
+  $("curve_steer").addEventListener("input", () => {
+    applyCurveFromSteer(parseFloat($("curve_steer").value || 0));
+  });
+}
+
+$("lockAll").addEventListener("change", () => {
+  if ($("lockAll").checked) $("lockSides").checked = false;
+});
+$("lockSides").addEventListener("change", () => {
+  if ($("lockSides").checked) $("lockAll").checked = false;
+});
+
+function updateSliderLabel(k) {
+  const el = $(k), lbl = $("v_" + k);
+  if (!el || !lbl) return;
+  const val = parseFloat(el.value);
+  if (["kp_yaw", "kd_yaw", "scrub_factor", "duration_s"].includes(k)) {
+    lbl.textContent = val.toFixed(2);
+  } else if (["stop_tolerance_deg", "timeout_s"].includes(k)) {
+    lbl.textContent = val.toFixed(1);
+  } else {
+    lbl.textContent = String(Math.round(val));
+  }
+}
+
+let livePushTimer = null;
+function pushLiveParamsThrottled() {
+  if (!appState || !appState.active_job) return;
+  if (livePushTimer) return;
+  livePushTimer = setTimeout(() => {
+    livePushTimer = null;
+    apiPost("/api/params", { params: readParamsFromUI() });
+  }, 55);
+}
+
+function nudge(key, delta) {
+  const el = $(key);
+  if (!el) return;
+  const next = Math.max(parseFloat(el.min), Math.min(parseFloat(el.max), parseFloat(el.value) + delta));
+  el.value = next;
+  updateSliderLabel(key);
+  syncWheelLocks(key, next);
+  pushLiveParamsThrottled();
+}
+
+async function startLiveSpin(dir) {
+  chartHistory = [];
+  const res = await apiPost("/api/run/live_spin", { direction: dir, params: readParamsFromUI() });
+  if (!res.ok) showNotice(res.error || "Failed to start live spin");
+  else showNotice("");
+}
+
+  for (const k of SLIDER_KEYS) {
+    const el = $(k);
+    if (el) {
+      el.addEventListener("input", () => {
+        updateSliderLabel(k);
+        syncWheelLocks(k, el.value);
+        if (WHEEL_PWM_KEYS.includes(k)) syncBothPwmSliderFromWheels();
+        pushLiveParamsThrottled();
+      });
+      updateSliderLabel(k);
+    }
+  }
+  syncBothPwmSliderFromWheels();
+
+// Tabs
+document.querySelectorAll(".tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    $("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+async function apiPost(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+function showNotice(msg) {
+  const bar = $("noticeBar");
+  if (!msg) {
+    bar.classList.remove("show");
+    bar.textContent = "";
+  } else {
+    bar.textContent = msg;
+    bar.classList.add("show");
+  }
+}
+
+async function estop() {
+  stopHold();
+  await apiPost("/api/stop");
+}
+
+$("estopBtn").addEventListener("click", estop);
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "Escape") {
+    if (document.activeElement && ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+    e.preventDefault();
+    estop();
+  }
+});
+
+$("toggleRigBtn").addEventListener("click", async () => {
+  const next = appState && appState.rig_mode === "hardware" ? "sim" : "hardware";
+  const res = await apiPost("/api/connect", { mode: next });
+  if (!res.ok && res.error) showNotice("Could not connect to ESP32 hardware: " + res.error);
+  else showNotice("");
+});
+
+$("calImuBtn").addEventListener("click", async () => {
+  $("calImuBtn").textContent = "Calibrating…";
+  const res = await apiPost("/api/imu/calibrate");
+  $("calImuBtn").textContent = "Calibrate IMU";
+  showNotice(res.message || res.error || "");
+});
+
+$("forceArmBtn").addEventListener("click", async () => {
+  const btn = $("forceArmBtn");
+  btn.disabled = true;
+  btn.textContent = "Arming…";
+  try {
+    const res = await apiPost("/api/arm", { force: true });
+    if (!res.ok) {
+      showNotice("Force Arm failed: " + (res.error || "unknown error"));
+    } else {
+      showNotice("FORCE ARMED — motors held armed at 0 PWM. Press E-STOP or Space to disarm.");
+    }
+  } catch (err) {
+    showNotice("Force Arm request failed: " + err);
+  } finally {
+    if (!appState || !appState.force_armed) {
+      btn.disabled = false;
+      btn.textContent = "Force Arm";
+    }
+  }
+});
+
+async function runAngle(deg) {
+  $("target_deg").value = deg;
+  chartHistory = [];
+  const res = await apiPost("/api/run/angle", { target_deg: deg, params: readParamsFromUI() });
+  if (!res.ok) showNotice(res.error || "Failed to start angle turn");
+  else showNotice("");
+}
+
+async function runOpenLoop(dir) {
+  chartHistory = [];
+  const res = await apiPost("/api/run/open_loop", { direction: dir, params: readParamsFromUI() });
+  if (!res.ok) showNotice(res.error || "Failed to start open-loop turn");
+  else showNotice("");
+}
+
+async function runBreakaway(dir) {
+  chartHistory = [];
+  const res = await apiPost("/api/run/breakaway", { direction: dir, params: readParamsFromUI() });
+  if (!res.ok) showNotice(res.error || "Failed to start breakaway sweep");
+  else showNotice("");
+}
+
+function applyBreakawayRecommendations() {
+  const b = appState && appState.last_breakaway;
+  if (!b) return;
+  $("min_turn_pwm").value = b.recommended_min_pwm;
+  updateSliderLabel("min_turn_pwm");
+  if (b.recommended_trims) {
+    const base = b.recommended_min_pwm;
+    const map = { pwm_lr: "LR", pwm_lf: "LF", pwm_rf: "RF", pwm_rr: "RR" };
+    for (const [id, name] of Object.entries(map)) {
+      $(id).value = Math.max(0, Math.min(255, base + (b.recommended_trims[name] || 0)));
+      updateSliderLabel(id);
+    }
+  }
+  showNotice(`Applied Min Turn PWM = ${b.recommended_min_pwm} and per-wheel breakaway PWMs.`);
+}
+
+function applyScrub(val) {
+  $("scrub_factor").value = val;
+  updateSliderLabel("scrub_factor");
+  showNotice(`Updated Scrub Factor to ${val.toFixed(2)} (effective track ${(0.235 * val).toFixed(3)} m).`);
+}
+
+function applyManualScrub() {
+  const realDeg = parseFloat($("manualRealDeg").value);
+  const latest = appState && appState.latest;
+  if (!realDeg || Math.abs(realDeg) < 10 || !latest || Math.abs(latest.enc_yaw_deg) < 5) {
+    showNotice("Run a turn first, then enter the physically measured angle (e.g. 90).");
+    return;
+  }
+  const curScrub = parseFloat($("scrub_factor").value);
+  const rawEnc = Math.abs(latest.enc_yaw_deg) * curScrub;
+  const est = Math.max(0.8, Math.min(3.5, rawEnc / Math.abs(realDeg)));
+  applyScrub(est);
+}
+
+async function savePreset() {
+  const name = $("presetName").value.trim();
+  if (!name) return showNotice("Enter a preset name first.");
+  const res = await apiPost("/api/presets", { name, params: readParamsFromUI() });
+  if (res.ok) {
+    $("presetName").value = "";
+    showNotice(`Saved preset "${name}".`);
+  }
+}
+
+async function deletePreset(name) {
+  await apiPost("/api/presets/delete", { name });
+}
+
+function copyConfig() {
+  const text = JSON.stringify(readParamsFromUI(), null, 2);
+  navigator.clipboard?.writeText(text);
+  showNotice("Copied current turn config JSON to clipboard.");
+}
+
+async function clearHistory() {
+  await apiPost("/api/history/clear");
+}
+
+// Dead-man hold-to-turn buttons
+function startHold(dir, btn) {
+  stopHold();
+  holdDirection = dir;
+  btn.classList.add("active");
+  const ping = () => {
+    if (holdDirection !== dir) return;
+    apiPost("/api/hold", { direction: dir, params: readParamsFromUI() });
+  };
+  ping();
+  holdTimer = setInterval(ping, 110);
+}
+
+function stopHold() {
+  if (holdTimer) {
+    clearInterval(holdTimer);
+    holdTimer = null;
+  }
+  if (holdDirection !== 0) {
+    holdDirection = 0;
+    apiPost("/api/hold", { direction: 0 });
+  }
+  $("holdCCW").classList.remove("active");
+  $("holdFWD").classList.remove("active");
+  $("holdCW").classList.remove("active");
+  if ($("holdCurve")) $("holdCurve").classList.remove("active");
+}
+
+for (const [id, dir] of [["holdCCW", 1], ["holdFWD", 3], ["holdCW", -1], ["holdCurve", 2]]) {
+  const btn = $(id);
+  if (!btn) continue;
+  btn.addEventListener("pointerdown", (e) => { e.preventDefault(); startHold(dir, btn); });
+  btn.addEventListener("pointerup", stopHold);
+  btn.addEventListener("pointerleave", stopHold);
+  btn.addEventListener("pointercancel", stopHold);
+}
+window.addEventListener("blur", stopHold);
+
+// --- Canvas Rendering ---
+function drawRobot(latest, targetDeg) {
+  const c = $("robotCanvas");
+  const ctx = c.getContext("2d");
+  const w = c.width, h = c.height, cx = w / 2, cy = h / 2;
+  ctx.clearRect(0, 0, w, h);
+
+  // Subtle polar rings
+  ctx.strokeStyle = "#1c2e36";
+  ctx.lineWidth = 1;
+  for (const r of [48, 86]) {
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+  }
+  // Cardinal ticks (0 deg = up)
+  ctx.fillStyle = "#5f7a87";
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("0°", cx, 14);
+  ctx.fillText("180°", cx, h - 6);
+  ctx.fillText("+90°", 18, cy + 4);
+  ctx.fillText("-90°", w - 18, cy + 4);
+
+  const yawDeg = latest ? latest.yaw_deg : 0;
+  const encDeg = latest ? latest.enc_yaw_deg : 0;
+  const pwm = latest ? latest.pwm : [0, 0, 0, 0];
+  const rpm = latest ? latest.rpm : [0, 0, 0, 0];
+
+  // Target arc if active
+  if (typeof targetDeg === "number" && Math.abs(targetDeg) > 0.1) {
+    const startA = -Math.PI / 2;
+    const endA = startA - (targetDeg * Math.PI / 180);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 86, startA, endA, targetDeg > 0);
+    ctx.stroke();
+  }
+
+  // Encoder ghost heading line
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-(encDeg * Math.PI / 180));
+  ctx.strokeStyle = "rgba(245, 158, 11, 0.55)";
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -82); ctx.stroke();
+  ctx.restore();
+
+  // Chassis body rotated by active yaw (CCW positive -> canvas negative angle)
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-(yawDeg * Math.PI / 180));
+
+  // Body square
+  ctx.fillStyle = "#16262e";
+  ctx.strokeStyle = latest && latest.armed ? "#10b981" : "#3a5563";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.roundRect(-36, -38, 72, 76, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  // Front nose chevron
+  ctx.fillStyle = "#10b981";
+  ctx.beginPath();
+  ctx.moveTo(0, -32); ctx.lineTo(9, -18); ctx.lineTo(-9, -18); ctx.closePath();
+  ctx.fill();
+
+  // Heading ray
+  ctx.strokeStyle = "#10b981";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, -38); ctx.lineTo(0, -84); ctx.stroke();
+
+  // 4 Wheels: [LR, LF, RF, RR] -> positions
+  const wheels = [
+    { idx: 0, x: -46, y: 12 },  // LR
+    { idx: 1, x: -46, y: -30 }, // LF
+    { idx: 2, x: 36,  y: -30 }, // RF
+    { idx: 3, x: 36,  y: 12 },  // RR
+  ];
+  for (const wh of wheels) {
+    const p = pwm[wh.idx] || 0;
+    const r = rpm[wh.idx] || 0;
+    let col = "#334b57";
+    if (Math.abs(p) >= 60 && Math.abs(r) < 2.0) col = "#ef4444"; // Stalled!
+    else if (r > 2.0) col = "#10b981";
+    else if (r < -2.0) col = "#f59e0b";
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.roundRect(wh.x, wh.y, 10, 24, 3);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawChart() {
+  const c = $("chartCanvas");
+  const ctx = c.getContext("2d");
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Midline
+  ctx.strokeStyle = "#1f323b";
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+
+  if (chartHistory.length < 2) return;
+  const maxPts = 110;
+  const slice = chartHistory.slice(-maxPts);
+
+  const plotLine = (getter, maxAbs, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    slice.forEach((s, i) => {
+      const x = (i / (maxPts - 1)) * w;
+      const v = Math.max(-maxAbs, Math.min(maxAbs, getter(s)));
+      const y = h / 2 - (v / maxAbs) * (h * 0.44);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+
+  const maxRpm = (appState && appState.max_rpm) || 333;
+  plotLine((s) => s.yaw_rate_dps, 180, "#38bdf8");
+  plotLine((s) => 0.5 * (s.rpm[0] + s.rpm[1]), maxRpm, "#10b981");
+  plotLine((s) => 0.5 * (s.rpm[2] + s.rpm[3]), maxRpm, "#f59e0b");
+}
+
+function renderBreakaway(b) {
+  if (!b) return;
+  const w = b.wheels || {};
+  $("breakawayResult").innerHTML = `
+    <div style="margin-bottom:6px;">
+      <b>${b.timestamp} (${b.direction})</b> — ${b.status} | Chassis yaw start: <b>${b.chassis_pwm ?? "--"} PWM</b>
+    </div>
+    <div class="wheel-grid" style="margin-bottom:8px;">
+      <div class="wheel-box"><div class="w-name">LF</div><div class="w-rpm">${w.LF ?? "--"}</div></div>
+      <div class="wheel-box"><div class="w-name">RF</div><div class="w-rpm">${w.RF ?? "--"}</div></div>
+      <div class="wheel-box"><div class="w-name">LR</div><div class="w-rpm">${w.LR ?? "--"}</div></div>
+      <div class="wheel-box"><div class="w-name">RR</div><div class="w-rpm">${w.RR ?? "--"}</div></div>
+    </div>
+    <div class="row">
+      <span style="font-size:0.8rem;">Recommended Min PWM: <b>${b.recommended_min_pwm}</b></span>
+      <button class="primary" style="padding:6px 10px; font-size:0.78rem;" onclick="applyBreakawayRecommendations()">Apply Min PWM &amp; Trims</button>
+    </div>
+  `;
+}
+
+let lastPresetsJson = "";
+function renderPresets(presets) {
+  const j = JSON.stringify(presets || {});
+  if (j === lastPresetsJson) return;
+  lastPresetsJson = j;
+  const list = $("presetList");
+  list.innerHTML = "";
+  for (const [name, p] of Object.entries(presets || {})) {
+    const row = document.createElement("div");
+    row.className = "preset-row";
+    row.innerHTML = `
+      <div>
+        <div style="font-weight:600; font-size:0.86rem;">${name}</div>
+        <div style="font-size:0.74rem; color:var(--muted);">Min ${p.min_turn_pwm} | Kick +${p.kick_pwm} (${p.kick_ms}ms) | Kp ${p.kp_yaw} Kd ${p.kd_yaw} | Scrub ${p.scrub_factor}</div>
+      </div>
+      <div class="row">
+        <button class="secondary" style="padding:5px 9px; font-size:0.76rem;">Load</button>
+        <button style="padding:5px 9px; font-size:0.76rem; color:#fca5a5;">×</button>
+      </div>
+    `;
+    const btns = row.querySelectorAll("button");
+    btns[0].onclick = () => { applyParamsToUI(p); showNotice(`Loaded preset "${name}".`); };
+    btns[1].onclick = () => deletePreset(name);
+    list.appendChild(row);
+  }
+}
+
+let lastHistoryKey = "";
+function renderHistory(history) {
+  const key = (history || []).map((h) => h.id).join(",");
+  if (key === lastHistoryKey) return;
+  lastHistoryKey = key;
+  const el = $("historyList");
+  if (!history || !history.length) {
+    el.innerHTML = `<div style="color:var(--muted); font-size:0.84rem;">Run an Angle Turn or Open-Loop test above to see scored turn metrics and tuning suggestions.</div>`;
+    return;
+  }
+  el.innerHTML = history.map((r) => {
+    const cls = r.score >= 85 ? "score-hi" : (r.score >= 60 ? "score-mid" : "score-lo");
+    const scrubBtn = r.estimated_scrub_factor
+      ? `<button class="secondary" style="padding:3px 8px; font-size:0.74rem;" onclick="applyScrub(${r.estimated_scrub_factor})">Apply Scrub ${r.estimated_scrub_factor}</button>`
+      : "";
+    return `
+      <div class="run-item">
+        <div class="run-head">
+          <div>
+            <b>${r.label}</b>
+            <span style="font-size:0.74rem; color:var(--muted); margin-left:6px;">${r.timestamp} · ${r.status}</span>
+          </div>
+          <span class="score-pill ${cls}">Score ${r.score}</span>
+        </div>
+        <div class="run-metrics">
+          <span>Actual: <b>${r.final_yaw_deg}°</b></span>
+          ${r.error_deg !== null ? `<span>Err: <b>${r.error_deg > 0 ? "+" : ""}${r.error_deg}°</b></span>` : ""}
+          ${r.overshoot_deg !== null ? `<span>Overshoot: <b>${r.overshoot_deg}°</b></span>` : ""}
+          <span>Symmetry: <b>${r.lr_symmetry_pct}%</b></span>
+          <span>Breakaway: <b>${r.breakaway_spread_ms !== null ? r.breakaway_spread_ms + " ms" : "--"}</b></span>
+          <span>Peak: <b>${r.peak_yaw_rate_dps} °/s</b></span>
+          ${r.estimated_scrub_factor ? `<span>Scrub: <b>${r.estimated_scrub_factor}</b></span>` : ""}
+        </div>
+        <ul class="hints">${(r.hints || []).map((h) => `<li>${h}</li>`).join("")}</ul>
+        ${scrubBtn ? `<div class="row">${scrubBtn}</div>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+function updateUI(snap) {
+  const firstLoad = appState === null;
+  appState = snap;
+  if (firstLoad && snap.params) applyParamsToUI(snap.params);
+
+  // Badges
+  const isHw = snap.rig_mode === "hardware";
+  $("rigBadge").className = "badge " + (isHw ? "live" : "sim");
+  $("rigText").textContent = isHw ? "HARDWARE LIVE" : "SIMULATION";
+  $("toggleRigBtn").textContent = isHw ? "Switch to Sim" : "Connect Hardware";
+
+  $("imuBadge").className = "badge " + (snap.imu_available ? "live" : "");
+  $("imuText").textContent = snap.imu_available ? "IMU Ready" : "Encoders Only";
+
+  const isArmed = Boolean(snap.armed || (snap.latest && snap.latest.armed));
+  const isForceArmed = Boolean(snap.force_armed);
+  $("armBadge").className = "badge " + (isForceArmed ? "sim" : (isArmed ? "live" : "err"));
+  $("armText").textContent = isForceArmed ? "FORCE ARMED" : (isArmed ? "ARMED" : "DISARMED");
+  const armBtn = $("forceArmBtn");
+  armBtn.disabled = isForceArmed;
+  armBtn.className = "warn" + (isForceArmed ? " armed" : "");
+  armBtn.textContent = isForceArmed ? "Force Armed ✓" : "Force Arm";
+
+  $("jobLabel").textContent = snap.active_job || (isForceArmed ? "Idle (FORCE ARMED)" : "Idle (Disarmed)");
+  if (snap.connection_error) showNotice(snap.connection_error);
+
+  const latest = snap.latest;
+  if (latest) {
+    $("statYaw").textContent = latest.yaw_deg.toFixed(1) + "°";
+    $("statEncYaw").textContent = latest.enc_yaw_deg.toFixed(1) + "°";
+    $("statRate").textContent = latest.yaw_rate_dps.toFixed(1) + " °/s";
+    const lAvg = 0.5 * (Math.abs(latest.rpm[0]) + Math.abs(latest.rpm[1]));
+    const rAvg = 0.5 * (Math.abs(latest.rpm[2]) + Math.abs(latest.rpm[3]));
+    $("statBalance").textContent = Math.max(lAvg, rAvg) > 2
+      ? Math.round(100 * Math.min(lAvg, rAvg) / Math.max(lAvg, rAvg)) + "%"
+      : "--";
+
+    // Wheel order in telemetry: [LR, LF, RF, RR]
+    $("rpmLR").textContent = latest.rpm[0].toFixed(1) + " rpm";
+    $("rpmLF").textContent = latest.rpm[1].toFixed(1) + " rpm";
+    $("rpmRF").textContent = latest.rpm[2].toFixed(1) + " rpm";
+    $("rpmRR").textContent = latest.rpm[3].toFixed(1) + " rpm";
+    $("pwmLR").textContent = "PWM " + latest.pwm[0];
+    $("pwmLF").textContent = "PWM " + latest.pwm[1];
+    $("pwmRF").textContent = "PWM " + latest.pwm[2];
+    $("pwmRR").textContent = "PWM " + latest.pwm[3];
+
+    chartHistory.push(latest);
+    if (chartHistory.length > 160) chartHistory.shift();
+  }
+
+  drawRobot(latest, snap.target_deg);
+  drawChart();
+  if (snap.last_breakaway) renderBreakaway(snap.last_breakaway);
+  renderPresets(snap.presets);
+  renderHistory(snap.history);
+}
+
+// Initial state + SSE stream
+fetch("/api/state").then((r) => r.json()).then(updateUI).catch(() => {});
+const es = new EventSource("/api/stream");
+es.onmessage = (ev) => {
+  try { updateUI(JSON.parse(ev.data)); } catch (_) {}
+};
+es.onerror = () => {
+  $("rigBadge").className = "badge err";
+  $("rigText").textContent = "DISCONNECTED";
+};
+</script>
+</body>
+</html>

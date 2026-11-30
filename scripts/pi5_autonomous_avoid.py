@@ -196,7 +196,7 @@ def main():
             ("lifecycle_manager", ["ros2", "run", "nav2_lifecycle_manager", "lifecycle_manager",
                                    "--ros-args", "-r", "__node:=lifecycle_manager_web_drive",
                                    "--params-file", "/kenny/configs/pi5-web-collision.yaml"]),
-            ("bridge", ["python3", "-u", "scripts/pi5_nav2_drive.py", "--drive", "--startup-pwm", "190"]),
+            ("bridge", ["python3", "-u", "scripts/pi5_nav2_drive.py", "--drive", "--startup-pwm", "255"]),
         )
         for name, cmd in commands:
             with (args.log_dir / f"{name}.log").open("w") as out:
@@ -302,15 +302,19 @@ def main():
                     state = "FORWARD"
 
             if state == "FORWARD":
-                # Turn right when something is on the left; turn left when something is on the right.
+                # Differential curve avoidance:
+                #   < 0.52 m side wall -> tight pivot (0% / 100%) or spin in place
+                #   < 0.75 m side wall -> gentle curve (60% / 100%)
                 if left < 0.52 and right > left + 0.08:
                     vx, wz = 0.0, -TURN_SPEED
                 elif right < 0.52 and left > right + 0.08:
                     vx, wz = 0.0, TURN_SPEED
                 elif left < 0.75 and right > left + 0.08:
-                    vx, wz = FORWARD_SPEED * 0.7, -0.95
+                    # Gentle right curve (100% left / 60% right)
+                    vx, wz = FORWARD_SPEED * 0.80, -(FORWARD_SPEED * 0.40) / 0.235
                 elif right < 0.75 and left > right + 0.08:
-                    vx, wz = FORWARD_SPEED * 0.7, 0.95
+                    # Gentle left curve (60% left / 100% right)
+                    vx, wz = FORWARD_SPEED * 0.80, (FORWARD_SPEED * 0.40) / 0.235
                 else:
                     vx, wz = FORWARD_SPEED, 0.0
             elif state == "REVERSE":

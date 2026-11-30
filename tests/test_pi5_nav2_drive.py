@@ -157,13 +157,22 @@ class TestDrive(unittest.TestCase):
     def test_manual_pwm_ceiling_applies_to_startup_and_serial_output(self):
         self.assertEqual(valid_manual_pwm(100), 100)
         self.assertEqual(valid_manual_pwm(190), 190)
-        for value in (74, 191, True, 100.5):
+        self.assertEqual(valid_manual_pwm(255), 255)
+        for value in (74, 256, True, 100.5):
             with self.assertRaises(ValueError):
                 valid_manual_pwm(value)
         with self.assertRaises(ValueError):
             valid_manual_pwm(100, ceiling=75)
         servo = WheelServo(pwm_cap=100)
         self.assertEqual([servo.update(12, 0, .05, i * .05) for i in range(3)], [90, 100, 100])
+        # In-place turn gets 210 PWM breakaway floor; default running caps at 150 PWM.
+        turn_servo = WheelServo(pwm_cap=255)
+        self.assertEqual(turn_servo.update(40, 0, .05, 0.0, pwm_cap=255, breakaway_pwm=210), 210)
+        run_servo = WheelServo(pwm_cap=255)
+        self.assertEqual(run_servo.update(40, 0, .05, 0.0, pwm_cap=150), 90)
+        for i in range(1, 5):
+            duty = run_servo.update(40, 0, .05, i * .05, pwm_cap=150)
+        self.assertEqual(duty, 150)
         pair = Pair([Board(), Board()], drive_cap=140)
         pair.drive_cap = valid_manual_pwm(100, pair.drive_cap)
         pair.arm()
@@ -190,3 +199,22 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(synced[1], -70.0)
         self.assertAlmostEqual(synced[2], 52.5, places=1)
         self.assertAlmostEqual(synced[3], 52.5, places=1)
+
+    def test_mpu_yaw_rate_prevents_wheel_skid_heading_hallucination(self):
+        from scripts.test_wheel_odometer import DifferentialDriveOdometry
+        odom = DifferentialDriveOdometry(wheel_radius_m=0.04, track_width_m=0.235, counts_per_rev=1320)
+        odom.update_from_ticks(0, 0, timestamp_s=1.0, yaw_rate_rps=0.0)
+        # Wheels counter-rotate aggressively (skidding in place), but MPU gyro reports 0 rad/s.
+        pose = odom.update_from_ticks(-660, 660, timestamp_s=1.5, yaw_rate_rps=0.0)
+        self.assertAlmostEqual(pose.theta_rad, 0.0, places=5)
+        self.assertAlmostEqual(pose.angular_rps, 0.0, places=5)
+        # When MPU confirms real rotation (1.0 rad/s for 0.5 s), heading advances by 0.5 rad.
+        pose = odom.update_from_ticks(-900, 900, timestamp_s=2.0, yaw_rate_rps=1.0)
+        self.assertAlmostEqual(pose.theta_rad, 0.5, places=4)
+        self.assertAlmostEqual(pose.angular_rps, 1.0, places=4)
+        # Stationary gyro deadband (< 1 deg/s when wheels are completely stopped).
+        pose = odom.update_from_ticks(-900, 900, timestamp_s=2.5, yaw_rate_rps=0.005)
+        self.assertAlmostEqual(pose.theta_rad, 0.5, places=4)
+        # Stale/missing MPU (yaw_rate_rps=None) falls back to wheel-encoder differential.
+        pose = odom.update_from_ticks(-1100, 1100, timestamp_s=3.0, yaw_rate_rps=None)
+        self.assertGreater(pose.theta_rad, 0.5)

@@ -21,7 +21,10 @@ MAX_ACTIVE_GAP = .15
 START_MOTION_SAMPLES = 3
 PHYSICAL_WHEELS = ("left rear", "left front", "right front", "right rear")
 MIN_MANUAL_PWM = 75
-MAX_MANUAL_PWM = 190
+DEFAULT_RUN_PWM = 150
+IN_PLACE_TURN_PWM = 210
+MAX_MANUAL_PWM = 255
+VALID_DRIVE_CAPS = (75, 140, 150, 190, 210, 255)
 
 
 def valid_manual_pwm(pwm, ceiling=MAX_MANUAL_PWM):
@@ -33,7 +36,7 @@ def valid_manual_pwm(pwm, ceiling=MAX_MANUAL_PWM):
 def startup_cap(allow_drive, requested=None):
     """Use the measured startup cap only for explicitly enabled drive mode."""
     cap = requested if requested is not None else (140 if allow_drive else 75)
-    if cap not in (75, 140, 190) or (cap > 75 and not allow_drive):
+    if cap not in VALID_DRIVE_CAPS or (cap > 75 and not allow_drive):
         raise ValueError("startup PWM above 75 requires explicit --drive")
     return cap
 
@@ -44,8 +47,8 @@ class Pair:
         self.links = links
         if bench_wheel is not None and bench_wheel not in range(4):
             raise ValueError("invalid bench wheel")
-        if drive_cap not in (75, 140, 190):
-            raise ValueError("drive cap must be 75, 140, or 190 PWM")
+        if drive_cap not in VALID_DRIVE_CAPS:
+            raise ValueError("drive cap must be 75, 140, 150, 190, 210, or 255 PWM")
         self.bench_wheel = bench_wheel
         self.drive_cap = drive_cap
         self.sequence = 0
@@ -97,6 +100,7 @@ class Pair:
                         break
                 else:
                     raise RuntimeError(f"missing SIDE acknowledgement for {side}")
+                link.write(f"MAXPWM {self.drive_cap}\n".encode())
             self.sequence = 0
             for link in self.links:
                 link.write(b"ARM\n")
@@ -135,7 +139,8 @@ class WheelServo:
         self.motion_samples = 0
         self.overspeed_cuts = 0
 
-    def update(self, target, rpm, dt, now, *, stall_seconds=3.0):
+    def update(self, target, rpm, dt, now, *, stall_seconds=3.0, pwm_cap=None, breakaway_pwm=None):
+        cap = self.pwm_cap if pwm_cap is None else min(self.pwm_cap, pwm_cap)
         if abs(target) < 1.5:
             self.duty, self.integrator, self.last_motion, self.started, self.overspeed_cuts = 0., 0., None, False, 0
             self.motion_samples = 0
@@ -168,23 +173,24 @@ class WheelServo:
                 self.last_motion = now
         else:
             self.motion_samples = 0
-        if not self.started and self.pwm_cap > MIN_MANUAL_PWM:
-            # Snappy breakaway ramp (450 PWM/s from 90 PWM) so all 4 wheels
-            # break skid-steer static friction together; once moving, seed PI.
+        if not self.started and cap > MIN_MANUAL_PWM:
+            # Snappy breakaway ramp (or direct 210 PWM floor on in-place turns)
+            # so all 4 wheels release skid-steer static friction together.
             if measured >= 1.5:
                 err = abs(target) - measured
-                self.integrator = max(0., min(self.pwm_cap, self.integrator + max(-200., min(80., 3. * err)) * dt))
+                self.integrator = max(0., min(cap, self.integrator + max(-200., min(80., 3. * err)) * dt))
                 effort = self.integrator + max(-20., min(20., 0.8 * err))
             else:
-                self.integrator = min(self.pwm_cap, max(90., self.integrator + 450. * dt))
+                floor = min(float(cap), float(breakaway_pwm)) if breakaway_pwm is not None else 90.0
+                self.integrator = min(cap, max(floor, self.integrator + 450. * dt))
                 effort = self.integrator
         else:
             # True PI controller (integrator kept separate from proportional
             # term so PWM never winds up or pulses).
             err = abs(target) - measured
-            self.integrator = max(0., min(self.pwm_cap, self.integrator + max(-180., min(140., 2.5 * err)) * dt))
+            self.integrator = max(0., min(cap, self.integrator + max(-180., min(140., 2.5 * err)) * dt))
             effort = self.integrator + max(-25., min(25., 0.8 * err))
-        self.duty = direction * min(self.pwm_cap, max(0., effort))
+        self.duty = direction * min(cap, max(0., effort))
         return round(self.duty)
 
 
@@ -255,7 +261,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
     from rcl_interfaces.msg import ParameterType
     from rcl_interfaces.srv import SetParametersAtomically
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import JointState, LaserScan
+    from sensor_msgs.msg import Imu, JointState, LaserScan
     from std_srvs.srv import SetBool
     from tf2_ros import TransformBroadcaster
 
@@ -273,6 +279,8 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
     watchdog_verified = not watchdog_on_arm
     configured_pwm_ceiling = pair.drive_cap
     manual_force = False
+    latest_imu = [None]
+    mpu_yaw_active = [False]
 
     def time_of(header, now, limit):
         age = (node.get_clock().now().nanoseconds - header.stamp.sec * 10**9 - header.stamp.nanosec) / 1e9
@@ -303,6 +311,11 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
         if msg.header.frame_id != "laser_frame" or len(valid) < 16 or sum(r < .35 for r in valid) >= 3:
             error = "scan invalid or obstacle inside commissioning stop radius"
         gate.mark("scan", sampled, error, observed_at=now)
+
+    def imu_yaw(msg):
+        wz = float(msg.angular_velocity.z)
+        if math.isfinite(wz):
+            latest_imu[0] = (time.monotonic(), wz)
 
     def enable(req, reply, pwm_limit=None, force=False):
         nonlocal watchdog_verified, servos, manual_force
@@ -414,10 +427,25 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             last_pwm = (previous[0].pwm0, previous[0].pwm1, previous[1].pwm0, previous[1].pwm1)
             servo_fault = None
             in_place_turn = current.left_rpm * current.right_rpm < 0
-            stall_limit = 6.0 if in_place_turn else 3.0
+            tight_pivot = (abs(current.left_rpm) < 1.5) != (abs(current.right_rpm) < 1.5)
+            stall_limit = 6.0 if (in_place_turn or tight_pivot) else 3.0
+            if in_place_turn:
+                step_cap = pair.drive_cap
+                step_breakaway = min(pair.drive_cap, IN_PLACE_TURN_PWM)
+            elif tight_pivot:
+                step_cap = min(pair.drive_cap, IN_PLACE_TURN_PWM)
+                step_breakaway = min(pair.drive_cap, 180)
+            else:
+                step_cap = min(pair.drive_cap, DEFAULT_RUN_PWM)
+                step_breakaway = None
             for wheel, servo, target, rpm, applied in zip(PHYSICAL_WHEELS, servos, targets, rpms, last_pwm):
                 try:
-                    duties.append(servo.update(target, rpm, dt, now, stall_seconds=stall_limit))
+                    duties.append(servo.update(
+                        target, rpm, dt, now,
+                        stall_seconds=stall_limit,
+                        pwm_cap=step_cap,
+                        breakaway_pwm=step_breakaway,
+                    ))
                 except RuntimeError as exc:
                     servo_fault = f"{wheel}: {exc} (target {target:.1f} RPM, measured {rpm:.1f} RPM, last PWM {applied})"
                     break
@@ -468,7 +496,15 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
             smooth_rpms = [0.45 * r + 0.55 * s for r, s in zip(rpms, smooth_rpms)]
         previous = states
         gate.mark("odometry", sampled)
-        p = integrator.update_from_ticks(*ticks, sampled)
+        imu_sample = latest_imu[0]
+        imu_wz = imu_sample[1] if (imu_sample is not None and sampled - imu_sample[0] <= 0.35) else None
+        if (imu_wz is not None) != mpu_yaw_active[0]:
+            mpu_yaw_active[0] = imu_wz is not None
+            if mpu_yaw_active[0]:
+                node.get_logger().info("MPU yaw validation active for /odom heading")
+            else:
+                node.get_logger().warning("MPU yaw feed stale; falling back to wheel-encoder heading")
+        p = integrator.update_from_ticks(*ticks, sampled, yaw_rate_rps=imu_wz)
         msg = Odometry()
         msg.header.stamp = node.get_clock().now().to_msg()
         msg.header.frame_id, msg.child_frame_id = "odom", "base_link"
@@ -511,6 +547,7 @@ def run(pair, allow_drive=False, *, watchdog_on_arm=False):
     node.create_subscription(TwistStamped, "/kenny/drive/cmd_vel", command, 1)
     node.create_subscription(TwistStamped, "/cmd_vel_smoothed", manual_command, 1)
     node.create_subscription(LaserScan, "/scan", scan, qos_profile_sensor_data)
+    node.create_subscription(Imu, "/kenny/imu/yaw_rate_candidate", imu_yaw, 10)
     node.create_service(SetBool, "/kenny/drive/enable", enable)
     node.create_service(SetParametersAtomically, "/kenny/drive/manual_enable", manual_enable)
     node.create_timer(CONTROL_PERIOD, tick)
@@ -535,7 +572,7 @@ def main():
                         help="run zero-PWM watchdog preflight and permit explicit drive enable")
     parser.add_argument("--watchdog-on-arm", action="store_true",
                         help="defer the zero-PWM watchdog preflight until the first Arm request")
-    parser.add_argument("--startup-pwm", type=int, choices=(75, 140, 190),
+    parser.add_argument("--startup-pwm", type=int, choices=VALID_DRIVE_CAPS,
                         help="drive-mode startup cap (default 140 with --drive; 75 in monitor mode)")
     args = parser.parse_args()
     if args.watchdog_on_arm and not args.drive:
