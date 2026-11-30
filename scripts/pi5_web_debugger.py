@@ -4,12 +4,14 @@ The web server owns no serial ports. Motion requires an independently running
 Collision Monitor and the guarded pi5_nav2_drive bridge. Bind to loopback only.
 """
 import argparse
+from collections import deque
 import heapq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
+import random
 import secrets
 import threading
 import time
@@ -157,7 +159,7 @@ def _smooth_axis(v):
     return math.copysign(curved, v)
 
 
-def plan_shortest_path(grid, meta, start_xy, goal_xy, *, robot_radius=0.20, waypoint_step=0.35):
+def plan_shortest_path(grid, meta, start_xy, goal_xy, *, robot_radius=0.20, waypoint_step=0.35, require_found=False):
     """Compute the shortest obstacle-free path on a 2D OccupancyGrid using 8-connected A*.
 
     `grid` is a 2D sequence/array of shape (height, width) with ROS OccupancyGrid
@@ -304,7 +306,7 @@ def plan_shortest_path(grid, meta, start_xy, goal_xy, *, robot_radius=0.20, wayp
                 heapq.heappush(open_heap, (tentative + heuristic(nx, ny), tentative, nidx))
 
     if not found:
-        return [goal_xy]
+        return None if require_found else [goal_xy]
 
     # Reconstruct cell path and downsample into world waypoints.
     cells_rev = [goal_idx]
@@ -323,6 +325,130 @@ def plan_shortest_path(grid, meta, start_xy, goal_xy, *, robot_radius=0.20, wayp
             last_wx, last_wy = wx, wy
     waypoints.append((round(goal_xy[0], 3), round(goal_xy[1], 3)))
     return waypoints
+
+
+def select_roaming_goal(
+    grid,
+    meta,
+    pose_xy,
+    *,
+    min_dist=0.75,
+    max_dist=2.2,
+    robot_radius=0.28,
+    recent_goals=(),
+    max_attempts=28,
+    rng=None,
+):
+    """Select a nearby free, obstacle-cleared, A*-navigable goal for roaming mode.
+
+    Returns (x, y, yaw) in world meters/radians, or None if no valid free path exists.
+    """
+    w, h = int(meta["width"]), int(meta["height"])
+    res = float(meta["resolution"])
+    ox, oy = float(meta["origin_x"]), float(meta["origin_y"])
+    if w < 2 or h < 2 or res <= 0:
+        return None
+
+    rx, ry = float(pose_xy[0]), float(pose_xy[1])
+    inflate_r = max(1, int(math.ceil(robot_radius / res)))
+    rand = rng if rng is not None else random
+
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.asarray(grid, dtype=np.int16)
+        free = (arr >= 0) & (arr < 20)
+        occ = (arr >= 50).astype(np.uint8)
+        k_hard = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * inflate_r + 1, 2 * inflate_r + 1))
+        blocked = cv2.dilate(occ, k_hard) > 0
+        # Require candidate cell itself to be known free and away from obstacles
+        safe_free = free & (~blocked)
+        ys, xs = np.nonzero(safe_free)
+        if xs.size == 0:
+            return None
+        wx_all = ox + (xs.astype(np.float64) + 0.5) * res
+        wy_all = oy + (ys.astype(np.float64) + 0.5) * res
+        dists = np.hypot(wx_all - rx, wy_all - ry)
+        near_mask = (dists >= min_dist) & (dists <= max_dist)
+        indices = np.nonzero(near_mask)[0]
+        if indices.size == 0:
+            wider_mask = (dists >= 0.45) & (dists <= max(3.2, max_dist + 1.0))
+            indices = np.nonzero(wider_mask)[0]
+        if indices.size == 0:
+            return None
+        idx_list = indices.tolist()
+        rand.shuffle(idx_list)
+        candidates = [(float(wx_all[i]), float(wy_all[i]), float(dists[i])) for i in idx_list[: max_attempts * 3]]
+    except Exception:
+        occ_cells = [(x, y) for y in range(h) for x in range(w) if grid[y][x] >= 50]
+        blocked = [[False] * w for _ in range(h)]
+        r2 = inflate_r * inflate_r
+        for ox_c, oy_c in occ_cells:
+            for dy in range(-inflate_r, inflate_r + 1):
+                ny = oy_c + dy
+                if not 0 <= ny < h:
+                    continue
+                for dx in range(-inflate_r, inflate_r + 1):
+                    nx = ox_c + dx
+                    if 0 <= nx < w and dx * dx + dy * dy <= r2:
+                        blocked[ny][nx] = True
+        near_cands = []
+        wide_cands = []
+        for cy in range(h):
+            wy = oy + (cy + 0.5) * res
+            for cx in range(w):
+                if blocked[cy][cx] or not (0 <= grid[cy][cx] < 20):
+                    continue
+                wx = ox + (cx + 0.5) * res
+                d = math.hypot(wx - rx, wy - ry)
+                if min_dist <= d <= max_dist:
+                    near_cands.append((wx, wy, d))
+                elif 0.45 <= d <= max(3.2, max_dist + 1.0):
+                    wide_cands.append((wx, wy, d))
+        candidates = near_cands or wide_cands
+        if not candidates:
+            return None
+        rand.shuffle(candidates)
+        candidates = candidates[: max_attempts * 3]
+
+    # Prefer spots not too close to recently visited roaming goals
+    def _novelty_key(item):
+        wx, wy, _ = item
+        if not recent_goals:
+            return 0
+        min_recent = min(math.hypot(wx - gx, wy - gy) for gx, gy in recent_goals)
+        return 0 if min_recent >= 0.55 else 1
+
+    candidates.sort(key=_novelty_key)
+
+    checked = 0
+    for wx, wy, straight_d in candidates:
+        if checked >= max_attempts:
+            break
+        checked += 1
+        path = plan_shortest_path(
+            grid,
+            meta,
+            (rx, ry),
+            (wx, wy),
+            robot_radius=0.20,
+            waypoint_step=0.35,
+            require_found=True,
+        )
+        if not path:
+            continue
+        # Verify path is reasonably direct (free and navigable, not a huge detour)
+        path_len = 0.0
+        px, py = rx, ry
+        for pt_x, pt_y in path:
+            path_len += math.hypot(pt_x - px, pt_y - py)
+            px, py = pt_x, pt_y
+        if path_len <= straight_d * 1.85 + 0.8:
+            yaw = math.atan2(wy - ry, wx - rx)
+            return (round(wx, 3), round(wy, 3), round(yaw, 3))
+
+    return None
 
 
 def differential_curve_cmd(base_speed, left_pct, right_pct):
@@ -408,6 +534,11 @@ class State:
         self.error = ""
         self.goal = None
         self.navigating = False
+        self.roaming = False
+        self.roam_paused_for_request = False
+        self.roam_next_pick_at = 0.
+        self.roam_history = deque(maxlen=6)
+        self._roam_spawning = False
         self.nav_state = "IDLE"
         self.nav_info = {}
         self.nav_cmd = (0., 0.)
@@ -510,6 +641,8 @@ class State:
         msg.pose.orientation.w = math.cos(yaw / 2.0)
         self.goal_publisher.publish(msg)
         with self.lock:
+            if str(source) != "roam" and self.roaming:
+                self.roam_paused_for_request = True
             self.goal = {"x": round(float(x), 3), "y": round(float(y), 3),
                          "yaw": round(math.degrees(yaw), 1), "source": str(source)}
 
@@ -594,6 +727,113 @@ class State:
         self.start_goal_nav(seconds=seconds)
         with self.lock:
             self.error = "Returning to base (0.00, 0.00, 0.0°)"
+
+    def set_roaming(self, enabled):
+        flag = bool(enabled)
+        with self.lock:
+            self.roaming = flag
+            self.roam_paused_for_request = False
+            if flag:
+                self.roam_next_pick_at = time.monotonic()
+                self.error = "Roaming mode enabled — selecting nearby free path"
+            else:
+                if self.navigating and self.goal and self.goal.get("source") == "roam":
+                    self.disarm("Roaming mode stopped", keep_roaming=False)
+                else:
+                    self.error = "Roaming mode disabled"
+
+    def handle_gesture_done(self, gesture="ok", seconds=45.0):
+        g = str(gesture or "").strip().lower()
+        with self.lock:
+            if self.roaming:
+                self.roam_paused_for_request = False
+                self.roam_next_pick_at = time.monotonic() + 0.4
+                if self.navigating and self.goal and self.goal.get("source") != "roam":
+                    self.disarm(f"Gesture '{g}' received — resuming roaming", keep_roaming=True)
+                else:
+                    self.error = f"Gesture '{g}' received — resuming roaming"
+                return {
+                    "ok": True,
+                    "action": "resume_roaming",
+                    "message": f"Gesture '{g}' — resuming roaming mode",
+                }
+        if g == "ok":
+            self.return_to_base(seconds=seconds)
+            return {"ok": True, "action": "return_to_base", "message": "Returning to base"}
+        return {"ok": True, "action": "noop", "message": f"Gesture '{g}' acknowledged"}
+
+    def _pick_roam_target(self):
+        with self.lock:
+            if not self.fresh("odom", 0.50):
+                return None
+            pose, _ = self._nav_pose()
+            map_grid = self.map_grid
+            recent = list(self.roam_history)
+            front, left, right, rear, _ = self._lidar_sectors()
+
+        rx, ry = float(pose["x"]), float(pose["y"])
+        cur_yaw = math.radians(float(pose.get("yaw", 0.0)))
+
+        if map_grid is not None:
+            grid, meta = map_grid
+            chosen = select_roaming_goal(
+                grid,
+                meta,
+                (rx, ry),
+                min_dist=0.75,
+                max_dist=2.2,
+                robot_radius=0.28,
+                recent_goals=recent,
+            )
+            if chosen is not None:
+                return chosen
+
+        # Fallback if SLAM OccupancyGrid is not yet populated: pick clearest LiDAR sector
+        sectors = [
+            (front, 0.0),
+            (left, math.pi / 2.0),
+            (right, -math.pi / 2.0),
+            (rear, math.pi),
+        ]
+        sectors.sort(key=lambda item: item[0], reverse=True)
+        best_clear, rel_ang = sectors[0]
+        if best_clear >= 1.25:
+            step_d = min(1.3, max(0.75, best_clear - 0.55))
+            ang = cur_yaw + rel_ang
+            gx = round(rx + step_d * math.cos(ang), 3)
+            gy = round(ry + step_d * math.sin(ang), 3)
+            return (gx, gy, round(ang, 3))
+        return None
+
+    def _spawn_next_roam_goal(self):
+        try:
+            target = self._pick_roam_target()
+            if target is None:
+                with self.lock:
+                    if self.roaming and not self.roam_paused_for_request:
+                        self.roam_next_pick_at = time.monotonic() + 2.0
+                        self.error = "Roaming: waiting for clear nearby path..."
+                return
+            gx, gy, gyaw = target
+            with self.lock:
+                if not self.roaming or self.roam_paused_for_request or self.navigating:
+                    return
+                self.roam_history.append((gx, gy))
+            self.set_goal(gx, gy, gyaw, source="roam")
+            self.start_goal_nav(seconds=25.0)
+            with self.lock:
+                if self.navigating:
+                    self.error = f"Roaming to ({gx:.2f}, {gy:.2f})"
+                else:
+                    self.roam_next_pick_at = time.monotonic() + 2.5
+        except Exception as exc:
+            with self.lock:
+                if self.roaming and not self.roam_paused_for_request:
+                    self.roam_next_pick_at = time.monotonic() + 2.5
+                    self.error = f"Roaming retry: {exc}"
+        finally:
+            with self.lock:
+                self._roam_spawning = False
 
     def _measure_yaw_rate_dps(self, now, cur_yaw):
         """Return live IMU gyro Z (deg/s) when fresh, else derive yaw rate from pose."""
@@ -1151,11 +1391,16 @@ class State:
             self.bridge_disarmed_since = None
         return False
 
-    def disarm(self, reason=""):
+    def disarm(self, reason="", *, keep_roaming=True):
         with self.lock:
             self.armed = False
             self.force_armed = False
             self.navigating = False
+            if not keep_roaming:
+                self.roaming = False
+                self.roam_paused_for_request = False
+            elif self.roaming and not self.roam_paused_for_request:
+                self.roam_next_pick_at = time.monotonic() + 1.5
             self.turn180_active = False
             self.turn180_done = False
             self.turn360_active = False
@@ -1296,13 +1541,24 @@ class State:
                     linear, angular = self.request
                 else:
                     linear, angular = (0., 0.)
+                    if (
+                        self.roaming
+                        and not self.roam_paused_for_request
+                        and not self.arm_pending
+                        and not self._roam_spawning
+                        and now >= self.roam_next_pick_at
+                    ):
+                        self._roam_spawning = True
+                        threading.Thread(target=self._spawn_next_roam_goal, daemon=True).start()
         self._publish_twist(linear, angular)
 
     def snapshot(self):
         with self.lock:
             now = time.monotonic()
             return {"armed": self.armed, "force_armed": self.force_armed, "arm_pending": self.arm_pending,
-                    "navigating": self.navigating, "nav_state": self.nav_state, "nav_info": self.nav_info,
+                    "navigating": self.navigating, "roaming": self.roaming,
+                    "roam_paused_for_request": self.roam_paused_for_request,
+                    "nav_state": self.nav_state, "nav_info": self.nav_info,
                     "nav_path": [[x, y] for x, y in self.nav_path[self.nav_path_index:]] if self.navigating else [],
                     "wheel_rpm": self.wheel_rpm, "pwm_limit": self.pwm_limit, "error": self.error,
                     "goal": self.goal,
@@ -1372,7 +1628,7 @@ def handler_for(state):
                 data = json.loads(self.rfile.read(size))
                 path = urlsplit(self.path).path
                 if path == "/api/stop":
-                    state.disarm("Stopped by operator")
+                    state.disarm("Stopped by operator", keep_roaming=bool(data.get("keep_roaming", False)))
                 elif path == "/api/arm":
                     if "force" in data:
                         state.arm(data["wheel_rpm"], data["pwm_limit"], bool(data["force"]))
@@ -1390,6 +1646,12 @@ def handler_for(state):
                     state.clear_goal()
                 elif path == "/api/return-to-base":
                     state.return_to_base(data.get("seconds", 45.0))
+                elif path == "/api/roam":
+                    state.set_roaming(bool(data.get("enabled", True)))
+                elif path == "/api/gesture/done":
+                    reply = state.handle_gesture_done(data.get("gesture", "ok"), seconds=data.get("seconds", 45.0))
+                    self.respond(200, json.dumps(reply).encode(), "application/json")
+                    return
                 elif path == "/api/lid":
                     reply = send_lid_command(action=data.get("action"), angle=data.get("angle"))
                     self.respond(200, json.dumps(reply).encode(), "application/json")

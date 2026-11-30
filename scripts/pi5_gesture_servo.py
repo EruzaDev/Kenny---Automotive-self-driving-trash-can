@@ -89,6 +89,27 @@ def detect_arduino_port_excluding(
         if getattr(port, "vid", None) in arduino_vids or any(k in haystack for k in arduino_keywords):
             return port.device
 
+    # Fallback on Raspberry Pi (including Pi 5): prefer the GPIO14/15 header UART
+    # (/dev/ttyAMA0) over the 3-pin debug UART (/dev/ttyAMA10).
+    for preferred in ("/dev/ttyAMA0", "/dev/serial0"):
+        if preferred in excluded_raw or resolve_device_path(preferred) in excluded_resolved:
+            continue
+        if preferred == "/dev/serial0" and resolve_device_path(preferred) == "/dev/ttyAMA10":
+            continue
+        for port in candidates:
+            if port.device == preferred:
+                return port.device
+
+    if ports is None:
+        gpio_uart = "/dev/ttyAMA0"
+        if (
+            gpio_uart not in excluded_raw
+            and resolve_device_path(gpio_uart) not in excluded_resolved
+            and os.path.exists(gpio_uart)
+            and os.access(gpio_uart, os.R_OK | os.W_OK)
+        ):
+            return gpio_uart
+
     return None
 
 
@@ -144,6 +165,51 @@ def trigger_return_to_base(base_url: str, seconds: float = 45.0, timeout: float 
             return False, f"HTTP {resp.status}"
     except Exception as exc:
         return False, str(exc)
+
+
+def trigger_gesture_done(
+    base_url: str,
+    gesture: str = "ok",
+    seconds: float = 45.0,
+    timeout: float = 2.0,
+) -> tuple[bool, str, str]:
+    """Notify pi5_web_debugger.py of an OK/Like completion gesture.
+
+    When roaming mode is active, Kenny resumes roaming; otherwise OK returns to base.
+    Returns (ok, action, message).
+    """
+    base = base_url.rstrip("/")
+    g = str(gesture or "ok").strip().lower()
+    try:
+        with urlopen(f"{base}/api/state", timeout=timeout) as resp:
+            state_payload = json.load(resp)
+        token = state_payload.get("token")
+        if not token:
+            return False, "error", "Missing debugger session token"
+        req = UrlRequest(
+            f"{base}/api/gesture/done",
+            data=json.dumps({"gesture": g, "seconds": float(seconds)}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Origin": base,
+                "X-Kenny-Token": str(token),
+            },
+            method="POST",
+        )
+        with urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                reply = json.load(resp)
+                return (
+                    bool(reply.get("ok", True)),
+                    str(reply.get("action", "noop")),
+                    str(reply.get("message", "Gesture acknowledged")),
+                )
+            return False, "error", f"HTTP {resp.status}"
+    except Exception as exc:
+        if g == "ok":
+            ok_ret, ret_msg = trigger_return_to_base(base, seconds=seconds, timeout=timeout)
+            return ok_ret, "return_to_base" if ok_ret else "error", ret_msg
+        return False, "error", str(exc)
 
 
 def classify_mediapipe_pose(points: Any, width: int, height: int) -> tuple[str, str]:
@@ -280,6 +346,15 @@ class GestureState:
                 snap["age"] = None
             return snap
 
+    def set_servo(self, servo: Any, *, port: str | None = None, error: str | None = None) -> None:
+        with self.lock:
+            self.servo = servo
+            self.data["connected"] = servo is not None
+            self.data["port"] = port if port is not None else (servo.port if servo is not None else None)
+            self.data["angle"] = servo.current_angle if servo is not None else None
+            self.data["error"] = error
+            self.data["last_update"] = time.time()
+
     def command_servo(self, angle: int, force: bool = False) -> int:
         clamped = max(0, min(180, int(angle)))
         with self.lock:
@@ -289,6 +364,10 @@ class GestureState:
             self.data["angle"] = self.servo.current_angle
             self.data["last_update"] = time.time()
             return self.servo.current_angle
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
 
 
 def start_status_server(state: GestureState, port: int) -> tuple[ThreadingHTTPServer, threading.Thread]:
@@ -336,7 +415,7 @@ def start_status_server(state: GestureState, port: int) -> tuple[ThreadingHTTPSe
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = _ReusableThreadingHTTPServer(("127.0.0.1", port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -397,28 +476,38 @@ def main(argv: list[str] | None = None) -> int:
         hand_gate.load()
         print("[GestureServo] MediaPipe ready (hand crop + 21-joint pose check).", flush=True)
 
-    port = args.port
-    if not port and not args.dry_run:
-        port = detect_arduino_port_excluding(args.exclude_port)
-
-    servo = None
-    servo_error = None
-    if args.dry_run:
-        servo = gs.ServoController(dry_run=True)
-        servo.connect()
-        servo.set_angle(args.close_angle, force=True)
-    elif port:
-        candidate = gs.ServoController(port=port, baud=args.baud)
+    def _try_connect_servo(*, quiet: bool = False) -> tuple[Any, str | None]:
+        if args.dry_run:
+            dry = gs.ServoController(dry_run=True)
+            dry.connect()
+            dry.set_angle(args.close_angle, force=True)
+            return dry, None
+        detected_port = args.port or detect_arduino_port_excluding(args.exclude_port)
+        if not detected_port:
+            err = "No Arduino Uno serial port found (excluding LiDAR/ESP32)."
+            if not quiet:
+                print(f"[GestureServo] Warning: {err} Continuing monitor-only (auto-retrying).", flush=True)
+            return None, err
+        candidate = gs.ServoController(port=detected_port, baud=args.baud)
         try:
             candidate.connect()
             candidate.set_angle(args.close_angle, force=True)
-            servo = candidate
+            print(f"[GestureServo] Connected to Arduino on {detected_port} @ {args.baud} baud.", flush=True)
+            return candidate, None
         except Exception as exc:
-            servo_error = str(exc)
-            print(f"[GestureServo] Warning: Arduino unavailable on {port} ({exc}); continuing monitor-only.", flush=True)
-    else:
-        servo_error = "No Arduino Uno serial port found (excluding LiDAR/ESP32)."
-        print(f"[GestureServo] Warning: {servo_error} Continuing monitor-only.", flush=True)
+            try:
+                candidate.close()
+            except Exception:
+                pass
+            err = str(exc)
+            if not quiet:
+                print(
+                    f"[GestureServo] Warning: Arduino unavailable on {detected_port} ({exc}); continuing monitor-only (auto-retrying).",
+                    flush=True,
+                )
+            return None, err
+
+    servo, servo_error = _try_connect_servo(quiet=False)
 
     state = GestureState(servo, open_angle=args.open_angle, close_angle=args.close_angle)
     source_label = f"camera:{args.camera}" if args.camera is not None else args.rgb_url
@@ -460,11 +549,36 @@ def main(argv: list[str] | None = None) -> int:
     interval = 1.0 / max(0.5, float(args.fps))
     nav_base_url = debugger_base_url(args.rgb_url, args.debugger_url)
     last_return_ts = -1e9
+    last_reconnect_ts = time.monotonic()
     frames = 0
+
+    def _send_servo_angle(angle: int) -> None:
+        nonlocal servo
+        if servo is None:
+            return
+        try:
+            with state.lock:
+                servo.set_angle(angle)
+        except Exception as exc:
+            print(f"[GestureServo] Warning: Arduino serial write failed ({exc}); will auto-reconnect.", flush=True)
+            try:
+                servo.close()
+            except Exception:
+                pass
+            servo = None
+            state.set_servo(None, error=f"Arduino disconnected: {exc}")
 
     try:
         while not stop_event.is_set():
             t0 = time.monotonic()
+            if servo is None and not args.dry_run and (t0 - last_reconnect_ts >= 5.0):
+                last_reconnect_ts = t0
+                new_servo, new_err = _try_connect_servo(quiet=True)
+                if new_servo is not None:
+                    servo = new_servo
+                    state.set_servo(servo, port=servo.port, error=None)
+                elif new_err:
+                    state.update(error=new_err)
             if cap is not None:
                 import cv2
 
@@ -535,21 +649,22 @@ def main(argv: list[str] | None = None) -> int:
                 mp_reason = "MediaPipe disabled"
 
             stable_gesture = stabilizer.update(raw_gesture)
-            if stable_gesture == "ok":
+            if stable_gesture in ("ok", "like", "thumbs_up"):
+                _send_servo_angle(args.close_angle)
                 now_mono = time.monotonic()
                 if now_mono - last_return_ts >= max(1.0, float(args.return_cooldown)):
                     last_return_ts = now_mono
-                    if servo is not None:
-                        with state.lock:
-                            servo.set_angle(args.close_angle)
-                    ok_ret, ret_msg = trigger_return_to_base(nav_base_url)
-                    print(f"[GestureServo] OK detected -> Return to Base: {ret_msg}", flush=True)
-                    state.update(last_action="return_to_base", return_to_base_status=ret_msg, error=None if ok_ret else ret_msg)
+                    ok_ret, action_name, ret_msg = trigger_gesture_done(nav_base_url, gesture=stable_gesture)
+                    print(f"[GestureServo] {stable_gesture.upper()} detected -> {action_name}: {ret_msg}", flush=True)
+                    state.update(
+                        last_action=action_name,
+                        return_to_base_status=ret_msg,
+                        error=None if ok_ret else ret_msg,
+                    )
             else:
                 target = mapper.target_angle(stable_gesture)
-                if target is not None and servo is not None:
-                    with state.lock:
-                        servo.set_angle(target)
+                if target is not None:
+                    _send_servo_angle(target)
 
             state.update(
                 raw_gesture=raw_gesture,

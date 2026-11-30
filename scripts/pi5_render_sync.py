@@ -901,8 +901,9 @@ class KennyRenderBridge:
                 yaw = float(cmd.get("yaw", 0.0))
                 label = cmd.get("label", "App Goal")
                 # If already armed/navigating, stop cleanly first so re-targeting works mid-trip
+                # Keep roaming armed if active so Kenny resumes roaming after OK/Like gesture.
                 if self.prev_navigating:
-                    self._local_post("/api/stop", {})
+                    self._local_post("/api/stop", {"keep_roaming": True})
                     time.sleep(0.2)
                 self._local_post("/api/goal", {"x": x, "y": y, "yaw": yaw, "source": "render_app"})
                 self._local_post("/api/goal/go", {"seconds": 45.0})
@@ -910,7 +911,7 @@ class KennyRenderBridge:
                 print(f"[render-sync] Executing goal -> {msg}", flush=True)
             elif ctype == "return_to_base":
                 if self.prev_navigating:
-                    self._local_post("/api/stop", {})
+                    self._local_post("/api/stop", {"keep_roaming": True})
                     time.sleep(0.2)
                 bx = float(cmd.get("x", 0.0))
                 by = float(cmd.get("y", 0.0))
@@ -923,8 +924,13 @@ class KennyRenderBridge:
                     self._local_post("/api/goal/go", {"seconds": 50.0})
                     msg = f"Returning to Base Dock ({bx:.2f}m, {by:.2f}m)"
                 print(f"[render-sync] Executing return_to_base -> {msg}", flush=True)
+            elif ctype == "roam":
+                enabled = bool(cmd.get("enabled", True))
+                self._local_post("/api/roam", {"enabled": enabled})
+                msg = "Roaming mode enabled on Pi5" if enabled else "Roaming mode stopped on Pi5"
+                print(f"[render-sync] Executing roam -> {msg}", flush=True)
             elif ctype == "cancel":
-                self._local_post("/api/stop", {})
+                self._local_post("/api/stop", {"keep_roaming": False})
                 msg = "Emergency stop — drive bridge disarmed"
                 print(f"[render-sync] Executing cancel/stop", flush=True)
             else:
@@ -1021,10 +1027,22 @@ class KennyRenderBridge:
         if navigating and planned_path:
             planned_path = [{"x": pose["x"], "y": pose["y"]}] + planned_path
 
+        dbg_goal = dbg.get("goal") or {}
+        roam_goal = None
+        if isinstance(dbg_goal, dict) and dbg_goal.get("source") == "roam" and "x" in dbg_goal and "y" in dbg_goal:
+            roam_goal = {
+                "x": round(float(dbg_goal["x"]), 3),
+                "y": round(float(dbg_goal["y"]), 3),
+                "yaw": round(math.radians(float(dbg_goal.get("yaw", 0.0))), 3),
+            }
+
         payload = {
             "robotName": self.robot_name,
             "armed": bool(dbg.get("armed")),
             "navigating": navigating,
+            "roaming": bool(dbg.get("roaming")),
+            "roamPausedForRequest": bool(dbg.get("roam_paused_for_request")),
+            "roamGoal": roam_goal,
             "navState": str(dbg.get("nav_state") or "IDLE"),
             "navDetail": err_text,
             "status": status,
