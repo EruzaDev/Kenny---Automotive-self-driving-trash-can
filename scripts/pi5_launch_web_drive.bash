@@ -145,16 +145,17 @@ if (( enable_gesture )); then
     fi
 fi
 
-if [[ -n ${KENNY_RENDER_URL:-} ]]; then
+render_url=${KENNY_RENDER_URL-https://kenny-new-api.onrender.com}
+if [[ -n $render_url ]]; then
     render_args=(
         python3 -u "$repo/scripts/pi5_render_sync.py"
-        --render-url "$KENNY_RENDER_URL"
+        --render-url "$render_url"
         --debugger-url "http://127.0.0.1:8765"
     )
     if [[ -n ${KENNY_API_TOKEN:-} ]]; then
         render_args+=(--token "$KENNY_API_TOKEN")
     fi
-    printf 'Starting render_sync (log: %s/render_sync.log)\n' "$logdir"
+    printf 'Starting render_sync -> %s (log: %s/render_sync.log)\n' "$render_url" "$logdir"
     "${render_args[@]}" >"$logdir/render_sync.log" 2>&1 &
     pids+=("$!")
 fi

@@ -765,8 +765,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--render-url",
-        default=os.environ.get("KENNY_RENDER_URL", ""),
-        help="Render API base URL, e.g. https://kenny-nav-api.onrender.com (or KENNY_RENDER_URL env)",
+        default=os.environ.get("KENNY_RENDER_URL", "https://kenny-new-api.onrender.com"),
+        help="Render API base URL (default https://kenny-new-api.onrender.com or KENNY_RENDER_URL env)",
     )
     parser.add_argument(
         "--token",
