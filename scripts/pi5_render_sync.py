@@ -387,18 +387,38 @@ def vectorize_room_map(
         all_x.extend(xs_p)
         all_y.extend(ys_p)
 
-        # Turn outer room polygon edges into crisp architectural walls
+        # Classify each outer polygon edge:
+        #   - 'wall': backed by actual LiDAR occupied returns (thick solid wall)
+        #   - 'frontier': no LiDAR return / open unseen edge (thin dashed line)
+        occ_near = _binary_dilate(occ_raw, radius=max(2, int(round(0.14 / res))))
+
+        def _edge_has_lidar_wall(p1, p2):
+            seg_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            steps = max(3, int(math.ceil(seg_len / max(res, 0.05))))
+            hits = 0
+            for k in range(steps + 1):
+                t = k / steps
+                wx = p1[0] + (p2[0] - p1[0]) * t
+                wy = p1[1] + (p2[1] - p1[1]) * t
+                col = int(round((wx - ox) / res - 0.5))
+                row = int(round(h - 1 - ((wy - oy) / res - 0.5)))
+                if 0 <= row < h and 0 <= col < w and occ_near[row, col]:
+                    hits += 1
+            return (hits / (steps + 1)) >= 0.35
+
         n_pts = len(snapped)
         for i in range(n_pts):
             p1 = snapped[i]
             p2 = snapped[(i + 1) % n_pts]
             if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) >= 0.12:
+                is_wall = _edge_has_lidar_wall(p1, p2)
                 wall_segments.append({
                     "x1": p1[0],
                     "y1": p1[1],
                     "x2": p2[0],
                     "y2": p2[1],
-                    "thickness": 0.14,
+                    "kind": "wall" if is_wall else "frontier",
+                    "thickness": 0.16 if is_wall else 0.04,
                 })
 
         # Extract interior furniture / obstacle blocks inside the room
@@ -892,9 +912,17 @@ class KennyRenderBridge:
                 if self.prev_navigating:
                     self._local_post("/api/stop", {})
                     time.sleep(0.2)
-                self._local_post("/api/return-to-base", {"seconds": 50.0})
-                msg = "Returning to Base Dock (0.00, 0.00)"
-                print(f"[render-sync] Executing return_to_base", flush=True)
+                bx = float(cmd.get("x", 0.0))
+                by = float(cmd.get("y", 0.0))
+                byaw = float(cmd.get("yaw", 0.0))
+                if math.hypot(bx, by) <= 0.05:
+                    self._local_post("/api/return-to-base", {"seconds": 50.0})
+                    msg = "Returning to Base Dock (0.00, 0.00)"
+                else:
+                    self._local_post("/api/goal", {"x": bx, "y": by, "yaw": byaw, "source": "return_to_base"})
+                    self._local_post("/api/goal/go", {"seconds": 50.0})
+                    msg = f"Returning to Base Dock ({bx:.2f}m, {by:.2f}m)"
+                print(f"[render-sync] Executing return_to_base -> {msg}", flush=True)
             elif ctype == "cancel":
                 self._local_post("/api/stop", {})
                 msg = "Emergency stop — drive bridge disarmed"
