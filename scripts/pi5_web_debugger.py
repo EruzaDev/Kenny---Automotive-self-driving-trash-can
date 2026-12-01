@@ -508,23 +508,27 @@ def joystick_command(x, y, wheel_rpm=DEFAULT_WHEEL_RPM, *, pivot_sign=1.0):
 
 
 class LidarPeopleTracker:
-    """Detect walking people from 2D LiDAR scans by tracking moving human-sized clusters in map frame."""
+    """Detect walking people from 2D LiDAR scans by tracking obviously moving human-sized clusters in map frame."""
 
     def __init__(
         self,
         *,
         min_range=0.25,
-        max_range=6.0,
+        max_range=4.5,
         cluster_gap_m=0.22,
-        min_cluster_pts=3,
-        min_width_m=0.08,
-        max_width_m=0.85,
+        min_cluster_pts=5,
+        min_width_m=0.15,
+        max_width_m=0.75,
         match_dist_m=0.65,
-        min_speed_mps=0.22,
+        min_speed_mps=0.45,
+        min_avg_speed_mps=0.35,
         max_speed_mps=2.5,
-        min_displacement_m=0.18,
-        min_hits=3,
-        track_ttl_s=1.2,
+        min_displacement_m=0.55,
+        min_hits=6,
+        min_moving_steps=4,
+        min_track_duration_s=0.6,
+        min_path_efficiency=0.65,
+        track_ttl_s=1.0,
     ):
         self.min_range = min_range
         self.max_range = max_range
@@ -534,9 +538,13 @@ class LidarPeopleTracker:
         self.max_width_m = max_width_m
         self.match_dist_m = match_dist_m
         self.min_speed_mps = min_speed_mps
+        self.min_avg_speed_mps = min_avg_speed_mps
         self.max_speed_mps = max_speed_mps
         self.min_displacement_m = min_displacement_m
         self.min_hits = min_hits
+        self.min_moving_steps = min_moving_steps
+        self.min_track_duration_s = min_track_duration_s
+        self.min_path_efficiency = min_path_efficiency
         self.track_ttl_s = track_ttl_s
         self._next_id = 1
         self._tracks = {}
@@ -631,12 +639,19 @@ class LidarPeopleTracker:
             cx, cy, width, dist, npts = objects[oi]
             tr = self._tracks[tid]
             dt = now - tr["last_t"]
+            step_dist = math.hypot(cx - tr["x"], cy - tr["y"])
+            tr["path_len"] += step_dist
             if dt >= 0.04:
                 inst_vx = (cx - tr["x"]) / dt
                 inst_vy = (cy - tr["y"]) / dt
-                alpha = 0.45
+                inst_speed = math.hypot(inst_vx, inst_vy)
+                alpha = 0.35
                 tr["vx"] = (1.0 - alpha) * tr["vx"] + alpha * inst_vx
                 tr["vy"] = (1.0 - alpha) * tr["vy"] + alpha * inst_vy
+                if self.min_avg_speed_mps <= inst_speed <= self.max_speed_mps:
+                    tr["moving_streak"] += 1
+                else:
+                    tr["moving_streak"] = 0
             tr["x"] = cx
             tr["y"] = cy
             tr["width"] = width
@@ -659,6 +674,8 @@ class LidarPeopleTracker:
                 "y": cy,
                 "vx": 0.0,
                 "vy": 0.0,
+                "path_len": 0.0,
+                "moving_streak": 0,
                 "width": width,
                 "dist": dist,
                 "npts": npts,
@@ -671,12 +688,24 @@ class LidarPeopleTracker:
         for tr in self._tracks.values():
             if tr["hits"] < self.min_hits:
                 continue
-            if (now - tr["last_t"]) > 0.6:
+            if tr["moving_streak"] < self.min_moving_steps:
+                continue
+            if (now - tr["last_t"]) > 0.45:
+                continue
+            elapsed = tr["last_t"] - tr["first_t"]
+            if elapsed < self.min_track_duration_s:
                 continue
             speed = math.hypot(tr["vx"], tr["vy"])
             disp = math.hypot(tr["x"] - tr["x0"], tr["y"] - tr["y0"])
-            if self.min_speed_mps <= speed <= self.max_speed_mps and disp >= self.min_displacement_m:
-                conf = min(1.0, 0.55 + 0.1 * min(tr["hits"], 5))
+            avg_speed = disp / elapsed
+            path_eff = disp / max(tr["path_len"], 1e-6)
+            if (
+                self.min_speed_mps <= speed <= self.max_speed_mps
+                and avg_speed >= self.min_avg_speed_mps
+                and disp >= self.min_displacement_m
+                and path_eff >= self.min_path_efficiency
+            ):
+                conf = min(1.0, 0.55 + 0.08 * min(tr["moving_streak"], 6))
                 walking.append({
                     "id": tr["id"],
                     "x": round(tr["x"], 3),

@@ -450,6 +450,58 @@ class NavigationStopTests(unittest.TestCase):
         self.assertFalse(state.armed)
         self.assertIn("skidding", state.error.lower())
 
+    def test_lidar_people_tracker_rejects_jitter_and_detects_obvious_walk(self):
+        import math
+
+        def make_scan(cx, cy, width=0.35, n_beams=360):
+            angle_min = -math.pi
+            angle_inc = 2.0 * math.pi / n_beams
+            ranges = [None] * n_beams
+            half_w = width / 2.0
+            for k in range(8):
+                frac = -1.0 + 2.0 * k / 7.0
+                px = cx
+                py = cy + frac * half_w
+                r = math.hypot(px, py)
+                ang = math.atan2(py, px)
+                idx = int(round((ang - angle_min) / angle_inc)) % n_beams
+                ranges[idx] = r
+            return ranges, angle_min, angle_inc
+
+        # 1. Static jittering obstacle (±0.08m oscillation) must NOT be detected.
+        tracker_jitter = module.LidarPeopleTracker()
+        for step in range(12):
+            t = step * 0.15
+            jitter = 0.08 if (step % 2 == 0) else -0.08
+            ranges, a_min, a_inc = make_scan(2.0 + jitter, 0.2 - jitter)
+            people = tracker_jitter.update(t, ranges, a_min, a_inc)
+            self.assertEqual(people, [])
+
+        # 2. Slow drift (0.25 m/s) must NOT be detected.
+        tracker_slow = module.LidarPeopleTracker()
+        for step in range(12):
+            t = step * 0.15
+            ranges, a_min, a_inc = make_scan(2.0, -0.5 + 0.25 * t)
+            people = tracker_slow.update(t, ranges, a_min, a_inc)
+            self.assertEqual(people, [])
+
+        # 3. Obviously walking person (0.9 m/s) IS detected after sustained motion,
+        #    and clears immediately once they stop.
+        tracker_walk = module.LidarPeopleTracker()
+        detected = []
+        for step in range(10):
+            t = step * 0.15
+            ranges, a_min, a_inc = make_scan(2.0, -1.0 + 0.9 * t)
+            detected = tracker_walk.update(t, ranges, a_min, a_inc)
+        self.assertEqual(len(detected), 1)
+        self.assertGreaterEqual(detected[0]["speed"], 0.45)
+
+        # Stops moving -> next scan clears the detection.
+        stopped_y = -1.0 + 0.9 * (9 * 0.15)
+        ranges, a_min, a_inc = make_scan(2.0, stopped_y)
+        after_stop = tracker_walk.update(10 * 0.15, ranges, a_min, a_inc)
+        self.assertEqual(after_stop, [])
+
 
 if __name__ == "__main__":
     unittest.main()
