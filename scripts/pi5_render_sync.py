@@ -20,16 +20,21 @@ import argparse
 from collections import deque
 from datetime import datetime, timezone
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request as UrlRequest, urlopen
 
 import numpy as np
@@ -92,6 +97,52 @@ def hardware_three_letter_hint(name):
         return "SRV"
     letters = "".join(ch for ch in key.upper() if ch.isalnum())
     return (letters + "HWD")[:3]
+
+
+def discover_lan_urls(port):
+    if not port or int(port) <= 0:
+        return []
+    port = int(port)
+    urls = []
+    seen = set()
+
+    def _add(url):
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+
+    # 1. Gather non-loopback IPv4 addresses via `hostname -I`
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True, timeout=1.5).strip()
+        for tok in out.split():
+            if "." in tok and not tok.startswith("127.") and not tok.startswith("169.254."):
+                _add(f"http://{tok}:{port}/api")
+    except Exception:
+        pass
+
+    # 2. Fallback UDP socket trick to detect primary outbound LAN IP
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.168.1.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                _add(f"http://{ip}:{port}/api")
+        finally:
+            s.close()
+    except Exception:
+        pass
+
+    # 3. mDNS .local hostname (works on Wi-Fi/hotspot with avahi-daemon)
+    try:
+        host = socket.gethostname().strip()
+        if host and host not in ("localhost", "sandbox"):
+            local_host = host if host.endswith(".local") else f"{host}.local"
+            _add(f"http://{local_host}:{port}/api")
+    except Exception:
+        pass
+    _add(f"http://kenny.local:{port}/api")
+    return urls
 
 
 # ============================================================================
@@ -740,6 +791,7 @@ class KennyRenderBridge:
         robot_name="Kenny-01",
         poll_hz=4.0,
         map_sync_interval=3.0,
+        lan_port=None,
     ):
         self.render_url = render_url.rstrip("/")
         if self.render_url.endswith("/api"):
@@ -755,6 +807,9 @@ class KennyRenderBridge:
         self.robot_name = robot_name
         self.poll_period = 1.0 / max(0.5, float(poll_hz))
         self.map_sync_interval = max(1.0, float(map_sync_interval))
+        if lan_port is None:
+            lan_port = int(os.environ.get("KENNY_LAN_PORT", "3001"))
+        self.lan_port = int(lan_port)
 
         self.local_token = ""
         self.last_map_hash = None
@@ -778,6 +833,571 @@ class KennyRenderBridge:
         self.last_recovery = None
         self.last_autofix_sig = ""
         self.last_autofix_at = 0.0
+
+        # Local LAN API & SSE state (works with zero internet over Wi-Fi / hotspot)
+        self._lan_lock = threading.RLock()
+        self._lan_sse_clients = []
+        self._lan_server = None
+        self._lan_urls_cache = []
+        self._lan_urls_at = 0.0
+        self._last_cloud_err_at = 0.0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self._lan_waypoints = [
+            {"id": "wp-dock", "name": "Base Dock", "x": 0.0, "y": 0.0, "yaw": 0.0, "category": "dock"}
+        ]
+        self._lan_user_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        self._lan_active_goal = None
+        self._lan_sync_log = [
+            {
+                "id": "lan-init-1",
+                "timestamp": now_iso,
+                "direction": "robot",
+                "title": "Kenny LAN API ready",
+                "detail": f"Direct Wi-Fi / hotspot control listening on port {self.lan_port}",
+                "status": "ok",
+            }
+        ]
+        self._lan_state = {
+            "robotName": self.robot_name,
+            "online": True,
+            "robotConnected": True,
+            "connectionMode": "lan",
+            "lanUrls": self.get_lan_urls(),
+            "armed": False,
+            "roaming": False,
+            "roamPausedForRequest": False,
+            "navState": "IDLE",
+            "navDetail": "Ready on LAN",
+            "missingSensors": [],
+            "sensorHealth": {},
+            "hardwareFault": None,
+            "hardwareRecovery": None,
+            "walkingPeople": [],
+            "battery": 88,
+            "status": "idle",
+            "pose": dict(self.last_pose),
+            "userPose": dict(self._lan_user_pose),
+            "activeGoal": None,
+            "plannedPath": [],
+            "progress": 0.0,
+            "remainingMeters": 0.0,
+            "waypoints": list(self._lan_waypoints),
+            "syncLog": list(self._lan_sync_log),
+            "lastUpdatedAt": now_iso,
+        }
+
+    def get_lan_urls(self, force=False):
+        now = time.monotonic()
+        if force or (now - self._lan_urls_at) > 15.0:
+            self._lan_urls_cache = discover_lan_urls(self.lan_port)
+            self._lan_urls_at = now
+        return list(self._lan_urls_cache)
+
+    def _add_lan_log(self, direction, title, detail, status="info"):
+        entry = {
+            "id": f"lan-{int(time.time() * 1000)}-{len(self._lan_sync_log)}",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "direction": direction,
+            "title": title,
+            "detail": detail,
+            "status": status,
+        }
+        with self._lan_lock:
+            self._lan_sync_log = [entry, *self._lan_sync_log][:30]
+            self._lan_state["syncLog"] = list(self._lan_sync_log)
+
+    def _broadcast_lan_event(self, event_name, data):
+        payload = f"event: {event_name}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+        with self._lan_lock:
+            clients = list(self._lan_sse_clients)
+        for q in clients:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except Exception:
+                    pass
+
+    def get_lan_map(self):
+        with self._lan_lock:
+            fp = self.last_uploaded_floorplan
+        if fp is None:
+            fp = self._load_or_build_cached_floorplan(pose=self.last_pose)
+        if fp is not None:
+            return fp
+        return {
+            "id": "kenny-lan-default",
+            "name": "Kenny Live LAN Map",
+            "resolution": 0.05,
+            "widthMeters": 10.0,
+            "heightMeters": 10.0,
+            "origin": [-5.0, -5.0, 0.0],
+            "coordinateFrame": "ros",
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+            "imageDataUrl": None,
+            "rooms": [],
+            "walls": [],
+            "wallSegments": [],
+            "obstacles": [],
+        }
+
+    def get_lan_state(self):
+        with self._lan_lock:
+            snap = dict(self._lan_state)
+            snap["lanUrls"] = self.get_lan_urls()
+            snap["waypoints"] = list(self._lan_waypoints)
+            snap["syncLog"] = list(self._lan_sync_log)
+            snap["userPose"] = dict(self._lan_user_pose)
+            snap["activeGoal"] = dict(self._lan_active_goal) if self._lan_active_goal else None
+            return snap
+
+    def _update_lan_state_from_payload(self, payload):
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lan_lock:
+            prev_status = self._lan_state.get("status")
+            self._lan_state.update({
+                "robotName": payload.get("robotName", self.robot_name),
+                "online": True,
+                "robotConnected": True,
+                "connectionMode": "lan",
+                "lanUrls": self.get_lan_urls(),
+                "armed": bool(payload.get("armed", False)),
+                "roaming": bool(payload.get("roaming", False)),
+                "roamPausedForRequest": bool(payload.get("roamPausedForRequest", False)),
+                "navState": str(payload.get("navState") or "IDLE"),
+                "navDetail": str(payload.get("navDetail") or ""),
+                "missingSensors": list(payload.get("missingSensors") or []),
+                "sensorHealth": dict(payload.get("sensorHealth") or {}),
+                "hardwareFault": payload.get("hardwareFault"),
+                "hardwareRecovery": payload.get("hardwareRecovery", self.last_recovery),
+                "walkingPeople": list(payload.get("walkingPeople") or []),
+                "status": str(payload.get("status") or "idle"),
+                "pose": dict(payload.get("pose") or self.last_pose),
+                "plannedPath": list(payload.get("plannedPath") or []),
+                "remainingMeters": float(payload.get("remainingMeters") or 0.0),
+                "progress": float(payload.get("progress") or 0.0),
+                "lastUpdatedAt": now_iso,
+            })
+            roam_goal = payload.get("roamGoal")
+            if isinstance(roam_goal, dict) and "x" in roam_goal and "y" in roam_goal:
+                self._lan_active_goal = {
+                    "id": f"roam-lan-{roam_goal['x']:.2f}-{roam_goal['y']:.2f}",
+                    "x": round(float(roam_goal["x"]), 3),
+                    "y": round(float(roam_goal["y"]), 3),
+                    "yaw": round(float(roam_goal.get("yaw", 0.0)), 3),
+                    "label": "Roaming Nearby",
+                    "sourceDevice": "Kenny Roam",
+                    "createdAt": self._lan_active_goal["createdAt"] if (self._lan_active_goal and self._lan_active_goal.get("isRoam")) else now_iso,
+                    "syncedBackAt": now_iso,
+                    "status": "navigating" if self._lan_state["status"] == "navigating" else "reached",
+                    "isRoam": True,
+                }
+            if self._lan_active_goal:
+                st = self._lan_state["status"]
+                if st in ("navigating", "reached", "canceled"):
+                    self._lan_active_goal["status"] = st
+            snap = self.get_lan_state()
+        if prev_status == "navigating" and snap["status"] == "reached" and snap.get("activeGoal") and not snap["activeGoal"].get("isRoam"):
+            self._broadcast_lan_event("goal_reached", snap)
+        self._broadcast_lan_event("state", snap)
+
+    def _run_direct_command(self, cmd):
+        """Execute a command directly on Pi5 (used by both LAN API and Render command queue)."""
+        ctype = cmd.get("type")
+        ok = True
+        msg = ""
+        recovery_status = None
+        try:
+            if ctype == "goal":
+                x = float(cmd["x"])
+                y = float(cmd["y"])
+                yaw = float(cmd.get("yaw", 0.0))
+                label = cmd.get("label", "App Goal")
+                if self.prev_navigating:
+                    self._local_post("/api/stop", {"keep_roaming": True})
+                    time.sleep(0.2)
+                self._local_post("/api/goal", {"x": x, "y": y, "yaw": yaw, "source": "render_app"})
+                self._local_post("/api/goal/go", {"seconds": 45.0})
+                msg = f"Navigating to {label} ({x:.2f}m, {y:.2f}m)"
+                print(f"[render-sync] Executing goal -> {msg}", flush=True)
+            elif ctype == "return_to_base":
+                if self.prev_navigating:
+                    self._local_post("/api/stop", {"keep_roaming": True})
+                    time.sleep(0.2)
+                bx = float(cmd.get("x", 0.0))
+                by = float(cmd.get("y", 0.0))
+                byaw = float(cmd.get("yaw", 0.0))
+                if math.hypot(bx, by) <= 0.05:
+                    self._local_post("/api/return-to-base", {"seconds": 50.0})
+                    msg = "Returning to Base Dock (0.00, 0.00)"
+                else:
+                    self._local_post("/api/goal", {"x": bx, "y": by, "yaw": byaw, "source": "return_to_base"})
+                    self._local_post("/api/goal/go", {"seconds": 50.0})
+                    msg = f"Returning to Base Dock ({bx:.2f}m, {by:.2f}m)"
+                print(f"[render-sync] Executing return_to_base -> {msg}", flush=True)
+            elif ctype == "roam":
+                enabled = bool(cmd.get("enabled", True))
+                self._local_post("/api/roam", {"enabled": enabled})
+                msg = "Roaming mode enabled on Pi5" if enabled else "Roaming mode stopped on Pi5"
+                print(f"[render-sync] Executing roam -> {msg}", flush=True)
+            elif ctype == "cancel":
+                self._local_post("/api/stop", {"keep_roaming": False})
+                msg = "Emergency stop — drive bridge disarmed"
+                print("[render-sync] Executing cancel/stop", flush=True)
+            elif ctype == "find_hardware":
+                requested_missing = [str(x).strip() for x in (cmd.get("missing") or []) if str(x).strip()]
+                requested_codes = [str(x).strip().upper() for x in (cmd.get("codes") or []) if str(x).strip()]
+                print(
+                    f"[render-sync] Executing find_hardware (requested={requested_codes or requested_missing})",
+                    flush=True,
+                )
+                hw = self._probe_hardware_health(force=True)
+                still_missing = list(hw.get("missingSensors") or [])
+                if still_missing:
+                    time.sleep(1.5)
+                    hw = self._probe_hardware_health(force=True)
+                    still_missing = list(hw.get("missingSensors") or [])
+                if not still_missing:
+                    recovery_status = "fixed"
+                    msg = "All missing sensors & controllers found on Pi5"
+                    self.last_recovery = {
+                        "status": "fixed",
+                        "target": [],
+                        "codes": [],
+                        "message": msg,
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+                    print(f"[render-sync] find_hardware -> {msg}", flush=True)
+                else:
+                    still_codes = [hardware_three_letter_hint(m) for m in still_missing]
+                    launched, launch_msg = self._trigger_agy_autofix(still_missing, still_codes)
+                    recovery_status = "autofix_triggered" if launched else "error"
+                    ok = launched
+                    msg = launch_msg
+                    self.last_recovery = {
+                        "status": recovery_status,
+                        "target": still_missing,
+                        "codes": still_codes,
+                        "message": msg,
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    }
+            else:
+                ok = False
+                msg = f"Unknown command type: {ctype}"
+        except HTTPError as exc:
+            ok = False
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                parsed = json.loads(err_body)
+                msg = parsed.get("error", err_body)
+            except Exception:
+                msg = f"HTTP {exc.code}: {exc.reason}"
+            print(f"[render-sync] Command {ctype} rejected by Pi5: {msg}", flush=True)
+        except Exception as exc:
+            ok = False
+            msg = str(exc)
+            print(f"[render-sync] Command {ctype} failed: {msg}", flush=True)
+        return ok, msg, recovery_status
+
+    def start_lan_server(self):
+        if not self.lan_port or self.lan_port <= 0 or self._lan_server is not None:
+            return
+        bridge = self
+
+        class LanHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def _send_cors(self):
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def _check_auth(self, parsed):
+                if not bridge.api_token:
+                    return True
+                if parsed.path == "/api/health":
+                    return True
+                auth = self.headers.get("Authorization", "")
+                if auth == f"Bearer {bridge.api_token}":
+                    return True
+                qs = parse_qs(parsed.query)
+                if qs.get("token", [""])[0] == bridge.api_token:
+                    return True
+                self._send_json(401, {"error": "Unauthorized"})
+                return False
+
+            def _read_json(self):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    return {}
+                raw = self.rfile.read(length)
+                try:
+                    return json.loads(raw.decode("utf-8"))
+                except Exception:
+                    return {}
+
+            def _send_json(self, code, data):
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_OPTIONS(self):
+                self.send_response(204)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                if not self._check_auth(parsed):
+                    return
+                if parsed.path == "/api/health":
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    self._send_json(200, {
+                        "ok": True,
+                        "mode": "lan",
+                        "robotConnected": True,
+                        "robotLastSeenAt": now_iso,
+                        "robotName": bridge.robot_name,
+                        "lanUrls": bridge.get_lan_urls(),
+                        "hostname": socket.gethostname(),
+                    })
+                elif parsed.path == "/api/map":
+                    self._send_json(200, bridge.get_lan_map())
+                elif parsed.path == "/api/state":
+                    self._send_json(200, bridge.get_lan_state())
+                elif parsed.path == "/api/events":
+                    self.send_response(200)
+                    self._send_cors()
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    q = queue.Queue(maxsize=32)
+                    with bridge._lan_lock:
+                        bridge._lan_sse_clients.append(q)
+                    try:
+                        init = {"map": bridge.get_lan_map(), "state": bridge.get_lan_state()}
+                        self.wfile.write(f"event: connected\ndata: {json.dumps(init)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        while True:
+                            try:
+                                msg = q.get(timeout=15.0)
+                                self.wfile.write(msg)
+                                self.wfile.flush()
+                            except queue.Empty:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        with bridge._lan_lock:
+                            if q in bridge._lan_sse_clients:
+                                bridge._lan_sse_clients.remove(q)
+                else:
+                    self._send_json(404, {"error": "Not found"})
+
+            def do_POST(self):
+                parsed = urlparse(self.path)
+                if not self._check_auth(parsed):
+                    return
+                body = self._read_json()
+                now_iso = datetime.now(timezone.utc).isoformat()
+
+                if parsed.path == "/api/goal":
+                    x = body.get("x")
+                    y = body.get("y")
+                    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+                        self._send_json(400, {"error": "x and y coordinates are required"})
+                        return
+                    yaw = float(body.get("yaw", 0.0) or 0.0)
+                    label = str(body.get("label") or "LAN Goal")
+                    return_to_base = bool(body.get("returnToBase", False))
+                    device_id = str(body.get("deviceId") or "LAN Device")
+                    goal = {
+                        "id": f"goal-lan-{int(time.time() * 1000)}",
+                        "x": round(float(x), 3),
+                        "y": round(float(y), 3),
+                        "yaw": round(yaw, 3),
+                        "label": label,
+                        "sourceDevice": device_id,
+                        "createdAt": now_iso,
+                        "syncedBackAt": now_iso,
+                        "status": "navigating",
+                    }
+                    ok, msg, _ = bridge._run_direct_command({
+                        "type": "return_to_base" if return_to_base else "goal",
+                        "x": goal["x"],
+                        "y": goal["y"],
+                        "yaw": goal["yaw"],
+                        "label": label,
+                    })
+                    goal["status"] = "navigating" if ok else "canceled"
+                    with bridge._lan_lock:
+                        bridge._lan_active_goal = goal
+                        bridge._lan_state["status"] = goal["status"]
+                        bridge._lan_state["navDetail"] = msg
+                    bridge._add_lan_log("outbound", f"LAN goal: {label}", msg, "ok" if ok else "warn")
+                    snap = bridge.get_lan_state()
+                    bridge._broadcast_lan_event("goal_synced", {"goal": goal, "state": snap})
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200 if ok else 500, {"ok": ok, "goal": goal, "state": snap, "message": msg})
+
+                elif parsed.path == "/api/roam":
+                    enabled = bool(body.get("enabled", True))
+                    ok, msg, _ = bridge._run_direct_command({"type": "roam", "enabled": enabled})
+                    with bridge._lan_lock:
+                        bridge._lan_state["roaming"] = enabled if ok else bridge._lan_state.get("roaming", False)
+                        bridge._lan_state["navDetail"] = msg
+                    bridge._add_lan_log("outbound", "LAN Roaming Mode", msg, "ok" if ok else "warn")
+                    snap = bridge.get_lan_state()
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200 if ok else 500, {"ok": ok, "roaming": snap["roaming"], "state": snap})
+
+                elif parsed.path == "/api/hardware/find":
+                    missing = [str(s).strip() for s in (body.get("missing") or []) if str(s).strip()]
+                    codes = [str(s).strip().upper() for s in (body.get("codes") or []) if str(s).strip()]
+                    ok, msg, rec_status = bridge._run_direct_command({
+                        "type": "find_hardware",
+                        "missing": missing,
+                        "codes": codes,
+                    })
+                    recovery = bridge.last_recovery or {
+                        "status": rec_status or ("fixed" if ok else "error"),
+                        "target": missing,
+                        "codes": codes,
+                        "message": msg,
+                        "updatedAt": now_iso,
+                    }
+                    with bridge._lan_lock:
+                        bridge._lan_state["hardwareRecovery"] = recovery
+                    bridge._add_lan_log("outbound", "LAN Hardware Recovery", msg, "ok" if rec_status == "fixed" else "warn")
+                    snap = bridge.get_lan_state()
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200, {"ok": ok, "dispatchedToRobot": True, "recovery": recovery, "state": snap})
+
+                elif parsed.path == "/api/dock":
+                    x = body.get("x")
+                    y = body.get("y")
+                    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+                        self._send_json(400, {"error": "x and y coordinates are required"})
+                        return
+                    dock = {
+                        "id": "wp-dock",
+                        "name": str(body.get("name") or "Base Dock"),
+                        "x": round(float(x), 2),
+                        "y": round(float(y), 2),
+                        "yaw": round(float(body.get("yaw", 0.0) or 0.0), 3),
+                        "category": "dock",
+                    }
+                    with bridge._lan_lock:
+                        others = [w for w in bridge._lan_waypoints if w.get("category") != "dock" and w.get("id") != "wp-dock"]
+                        bridge._lan_waypoints = [dock, *others]
+                    snap = bridge.get_lan_state()
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200, {"ok": True, "dock": dock, "state": snap})
+
+                elif parsed.path == "/api/user-pose":
+                    with bridge._lan_lock:
+                        bridge._lan_user_pose = {
+                            "x": float(body.get("x", 0.0) or 0.0),
+                            "y": float(body.get("y", 0.0) or 0.0),
+                            "yaw": float(body.get("yaw", 0.0) or 0.0),
+                        }
+                        user_pose = dict(bridge._lan_user_pose)
+                    bridge._broadcast_lan_event("state", bridge.get_lan_state())
+                    self._send_json(200, user_pose)
+
+                elif parsed.path == "/api/waypoints":
+                    name = str(body.get("name") or "").strip()[:32]
+                    x = body.get("x")
+                    y = body.get("y")
+                    if not name or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+                        self._send_json(400, {"error": "name, x, and y are required"})
+                        return
+                    wp = {
+                        "id": f"wp-{int(time.time() * 1000)}",
+                        "name": name,
+                        "x": round(float(x), 2),
+                        "y": round(float(y), 2),
+                        "yaw": float(body.get("yaw", 0.0) or 0.0),
+                        "category": "custom",
+                    }
+                    with bridge._lan_lock:
+                        bridge._lan_waypoints.append(wp)
+                    bridge._broadcast_lan_event("state", bridge.get_lan_state())
+                    self._send_json(201, wp)
+
+                elif parsed.path == "/api/map":
+                    fp = dict(bridge.get_lan_map())
+                    fp.update({
+                        "id": f"lan-custom-{int(time.time() * 1000)}",
+                        "name": str(body.get("name") or fp.get("name") or "Custom Map"),
+                        "resolution": float(body.get("resolution", fp.get("resolution", 0.05)) or 0.05),
+                        "widthMeters": float(body.get("widthMeters", fp.get("widthMeters", 10.0)) or 10.0),
+                        "heightMeters": float(body.get("heightMeters", fp.get("heightMeters", 10.0)) or 10.0),
+                        "imageDataUrl": body.get("imageDataUrl"),
+                        "updatedAt": now_iso,
+                    })
+                    with bridge._lan_lock:
+                        bridge.last_uploaded_floorplan = fp
+                    bridge._broadcast_lan_event("map", fp)
+                    self._send_json(200, fp)
+                else:
+                    self._send_json(404, {"error": "Not found"})
+
+            def do_DELETE(self):
+                parsed = urlparse(self.path)
+                if not self._check_auth(parsed):
+                    return
+                if parsed.path == "/api/goal":
+                    ok, msg, _ = bridge._run_direct_command({"type": "cancel"})
+                    with bridge._lan_lock:
+                        bridge._lan_state["roaming"] = False
+                        bridge._lan_state["roamPausedForRequest"] = False
+                        bridge._lan_state["status"] = "canceled"
+                        bridge._lan_state["navDetail"] = msg
+                        if bridge._lan_active_goal:
+                            bridge._lan_active_goal["status"] = "canceled"
+                    bridge._add_lan_log("outbound", "LAN Emergency Stop", msg, "warn")
+                    snap = bridge.get_lan_state()
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200, {"ok": ok, "state": snap})
+                elif parsed.path.startswith("/api/waypoints/"):
+                    wp_id = parsed.path.split("/api/waypoints/", 1)[1]
+                    with bridge._lan_lock:
+                        bridge._lan_waypoints = [w for w in bridge._lan_waypoints if w.get("id") != wp_id]
+                    bridge._broadcast_lan_event("state", bridge.get_lan_state())
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(404, {"error": "Not found"})
+
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        try:
+            self._lan_server = ReusableThreadingHTTPServer(("0.0.0.0", self.lan_port), LanHandler)
+            t = threading.Thread(target=self._lan_server.serve_forever, daemon=True, name="kenny-lan-api")
+            t.start()
+            urls = ", ".join(self.get_lan_urls(force=True))
+            print(f"[render-sync] LAN API server listening on 0.0.0.0:{self.lan_port} ({urls})", flush=True)
+        except OSError as exc:
+            print(f"[render-sync] Failed to start LAN API server on port {self.lan_port}: {exc}", flush=True)
 
     def _save_local_cache(self, floorplan, png_bytes=None, live_meta=None):
         try:
@@ -829,6 +1449,9 @@ class KennyRenderBridge:
         return None
 
     def _push_floorplan(self, floorplan, label="room map"):
+        with self._lan_lock:
+            self.last_uploaded_floorplan = floorplan
+        self._broadcast_lan_event("map", floorplan)
         reply = _http_json(
             f"{self.render_api}/robot/map",
             method="POST",
@@ -836,7 +1459,6 @@ class KennyRenderBridge:
             headers=self._render_headers(),
             timeout=15.0,
         )
-        self.last_uploaded_floorplan = floorplan
         self.cached_map_pushed = True
         print(
             f"[render-sync] Synced & autosaved {label} ({floorplan['name']}): "
@@ -1107,105 +1729,7 @@ class KennyRenderBridge:
         if len(self.handled_commands) > 100:
             self.handled_commands = set(list(self.handled_commands)[-50:])
 
-        ctype = cmd.get("type")
-        ok = True
-        msg = ""
-        recovery_status = None
-        try:
-            if ctype == "goal":
-                x = float(cmd["x"])
-                y = float(cmd["y"])
-                yaw = float(cmd.get("yaw", 0.0))
-                label = cmd.get("label", "App Goal")
-                # If already armed/navigating, stop cleanly first so re-targeting works mid-trip
-                # Keep roaming armed if active so Kenny resumes roaming after OK/Like gesture.
-                if self.prev_navigating:
-                    self._local_post("/api/stop", {"keep_roaming": True})
-                    time.sleep(0.2)
-                self._local_post("/api/goal", {"x": x, "y": y, "yaw": yaw, "source": "render_app"})
-                self._local_post("/api/goal/go", {"seconds": 45.0})
-                msg = f"Navigating to {label} ({x:.2f}m, {y:.2f}m)"
-                print(f"[render-sync] Executing goal -> {msg}", flush=True)
-            elif ctype == "return_to_base":
-                if self.prev_navigating:
-                    self._local_post("/api/stop", {"keep_roaming": True})
-                    time.sleep(0.2)
-                bx = float(cmd.get("x", 0.0))
-                by = float(cmd.get("y", 0.0))
-                byaw = float(cmd.get("yaw", 0.0))
-                if math.hypot(bx, by) <= 0.05:
-                    self._local_post("/api/return-to-base", {"seconds": 50.0})
-                    msg = "Returning to Base Dock (0.00, 0.00)"
-                else:
-                    self._local_post("/api/goal", {"x": bx, "y": by, "yaw": byaw, "source": "return_to_base"})
-                    self._local_post("/api/goal/go", {"seconds": 50.0})
-                    msg = f"Returning to Base Dock ({bx:.2f}m, {by:.2f}m)"
-                print(f"[render-sync] Executing return_to_base -> {msg}", flush=True)
-            elif ctype == "roam":
-                enabled = bool(cmd.get("enabled", True))
-                self._local_post("/api/roam", {"enabled": enabled})
-                msg = "Roaming mode enabled on Pi5" if enabled else "Roaming mode stopped on Pi5"
-                print(f"[render-sync] Executing roam -> {msg}", flush=True)
-            elif ctype == "cancel":
-                self._local_post("/api/stop", {"keep_roaming": False})
-                msg = "Emergency stop — drive bridge disarmed"
-                print(f"[render-sync] Executing cancel/stop", flush=True)
-            elif ctype == "find_hardware":
-                requested_missing = [str(x).strip() for x in (cmd.get("missing") or []) if str(x).strip()]
-                requested_codes = [str(x).strip().upper() for x in (cmd.get("codes") or []) if str(x).strip()]
-                print(
-                    f"[render-sync] Executing find_hardware (requested={requested_codes or requested_missing})",
-                    flush=True,
-                )
-                hw = self._probe_hardware_health(force=True)
-                still_missing = list(hw.get("missingSensors") or [])
-                if still_missing:
-                    # Brief pause & second probe in case USB hub / serial ports are re-enumerating
-                    time.sleep(1.5)
-                    hw = self._probe_hardware_health(force=True)
-                    still_missing = list(hw.get("missingSensors") or [])
-
-                if not still_missing:
-                    recovery_status = "fixed"
-                    msg = "All missing sensors & controllers found on Pi5"
-                    self.last_recovery = {
-                        "status": "fixed",
-                        "target": [],
-                        "codes": [],
-                        "message": msg,
-                        "updatedAt": datetime.now(timezone.utc).isoformat(),
-                    }
-                    print(f"[render-sync] find_hardware -> {msg}", flush=True)
-                else:
-                    still_codes = [hardware_three_letter_hint(m) for m in still_missing]
-                    launched, launch_msg = self._trigger_agy_autofix(still_missing, still_codes)
-                    recovery_status = "autofix_triggered" if launched else "error"
-                    ok = launched
-                    msg = launch_msg
-                    self.last_recovery = {
-                        "status": recovery_status,
-                        "target": still_missing,
-                        "codes": still_codes,
-                        "message": msg,
-                        "updatedAt": datetime.now(timezone.utc).isoformat(),
-                    }
-            else:
-                ok = False
-                msg = f"Unknown command type: {ctype}"
-        except HTTPError as exc:
-            ok = False
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-                parsed = json.loads(err_body)
-                msg = parsed.get("error", err_body)
-            except Exception:
-                msg = f"HTTP {exc.code}: {exc.reason}"
-            print(f"[render-sync] Command {ctype} rejected by Pi5: {msg}", flush=True)
-        except Exception as exc:
-            ok = False
-            msg = str(exc)
-            print(f"[render-sync] Command {ctype} failed: {msg}", flush=True)
-
+        ok, msg, recovery_status = self._run_direct_command(cmd)
         ack_payload = {"ok": ok, "message": msg}
         if recovery_status:
             ack_payload["recoveryStatus"] = recovery_status
@@ -1235,7 +1759,7 @@ class KennyRenderBridge:
 
         if dbg is None:
             # Local debugger / hardware stack still starting or recovering:
-            # keep cached map streamed and report standby status to Render.
+            # keep cached map streamed and report standby status to LAN + Render.
             payload = {
                 "robotName": self.robot_name,
                 "armed": False,
@@ -1245,6 +1769,8 @@ class KennyRenderBridge:
                 "missingSensors": hw_health.get("missingSensors", []),
                 "sensorHealth": hw_health.get("sensorHealth", {}),
                 "hardwareFault": hw_health.get("hardwareFault"),
+                "walkingPeople": [],
+                "lanUrls": self.get_lan_urls(),
                 "status": "idle",
                 "pose": pose,
                 "plannedPath": [],
@@ -1253,18 +1779,26 @@ class KennyRenderBridge:
             }
             if self.last_recovery is not None:
                 payload["hardwareRecovery"] = self.last_recovery
-            reply = _http_json(
-                f"{self.render_api}/robot/state",
-                method="POST",
-                payload=payload,
-                headers=self._render_headers(),
-                timeout=10.0,
-            )
-            if reply.get("needsMap"):
-                self._maybe_sync_map(None, pose, force=True)
-            for cmd in reply.get("commands") or []:
-                self._execute_command(cmd)
-            return reply
+            self._update_lan_state_from_payload(payload)
+            try:
+                reply = _http_json(
+                    f"{self.render_api}/robot/state",
+                    method="POST",
+                    payload=payload,
+                    headers=self._render_headers(),
+                    timeout=6.0,
+                )
+                if reply.get("needsMap"):
+                    self._maybe_sync_map(None, pose, force=True)
+                for cmd in reply.get("commands") or []:
+                    self._execute_command(cmd)
+                return reply
+            except (URLError, HTTPError, OSError, TimeoutError, ValueError) as exc:
+                now_m = time.monotonic()
+                if (now_m - self._last_cloud_err_at) > 15.0:
+                    print(f"[render-sync] Cloud unreachable (LAN still active): {exc}", flush=True)
+                    self._last_cloud_err_at = now_m
+                return {"ok": False, "lanOnly": True}
 
         navigating = bool(dbg.get("navigating"))
         nav_info = dbg.get("nav_info") or {}
@@ -1303,6 +1837,7 @@ class KennyRenderBridge:
                 "yaw": round(math.radians(float(dbg_goal.get("yaw", 0.0))), 3),
             }
 
+        walking_people = dbg.get("walking_people") or []
         payload = {
             "robotName": self.robot_name,
             "armed": bool(dbg.get("armed")),
@@ -1315,6 +1850,8 @@ class KennyRenderBridge:
             "missingSensors": hw_health.get("missingSensors", []),
             "sensorHealth": hw_health.get("sensorHealth", {}),
             "hardwareFault": hw_health.get("hardwareFault"),
+            "walkingPeople": walking_people,
+            "lanUrls": self.get_lan_urls(),
             "status": status,
             "pose": pose,
             "plannedPath": planned_path,
@@ -1324,22 +1861,32 @@ class KennyRenderBridge:
         if self.last_recovery is not None:
             payload["hardwareRecovery"] = self.last_recovery
 
-        reply = _http_json(
-            f"{self.render_api}/robot/state",
-            method="POST",
-            payload=payload,
-            headers=self._render_headers(),
-            timeout=10.0,
-        )
-        if reply.get("needsMap"):
-            self._maybe_sync_map(dbg, pose, force=True)
-        for cmd in reply.get("commands") or []:
-            self._execute_command(cmd)
-        return reply
+        self._update_lan_state_from_payload(payload)
+
+        try:
+            reply = _http_json(
+                f"{self.render_api}/robot/state",
+                method="POST",
+                payload=payload,
+                headers=self._render_headers(),
+                timeout=6.0,
+            )
+            if reply.get("needsMap"):
+                self._maybe_sync_map(dbg, pose, force=True)
+            for cmd in reply.get("commands") or []:
+                self._execute_command(cmd)
+            return reply
+        except (URLError, HTTPError, OSError, TimeoutError, ValueError) as exc:
+            now_m = time.monotonic()
+            if (now_m - self._last_cloud_err_at) > 15.0:
+                print(f"[render-sync] Cloud unreachable (LAN still active): {exc}", flush=True)
+                self._last_cloud_err_at = now_m
+            return {"ok": False, "lanOnly": True}
 
     def run_forever(self):
+        self.start_lan_server()
         print(
-            f"[render-sync] Bridging local {self.debugger_url} <-> Render {self.render_api}",
+            f"[render-sync] Bridging local {self.debugger_url} <-> Render {self.render_api} (LAN port {self.lan_port})",
             flush=True,
         )
         while True:
@@ -1385,6 +1932,12 @@ def main():
     )
     parser.add_argument("--poll-hz", type=float, default=4.0)
     parser.add_argument("--map-interval", type=float, default=3.0)
+    parser.add_argument(
+        "--lan-port",
+        type=int,
+        default=int(os.environ.get("KENNY_LAN_PORT", "3001")),
+        help="Local LAN API port for direct Wi-Fi/hotspot control without internet (0 to disable, default 3001)",
+    )
     args = parser.parse_args()
 
     if not args.render_url:
@@ -1397,6 +1950,7 @@ def main():
         fallback_map_yaml=args.map_yaml,
         poll_hz=args.poll_hz,
         map_sync_interval=args.map_interval,
+        lan_port=args.lan_port,
     )
 
     if args.once:

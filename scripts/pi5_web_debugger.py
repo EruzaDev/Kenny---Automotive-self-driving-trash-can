@@ -507,6 +507,191 @@ def joystick_command(x, y, wheel_rpm=DEFAULT_WHEEL_RPM, *, pivot_sign=1.0):
     return linear, angular
 
 
+class LidarPeopleTracker:
+    """Detect walking people from 2D LiDAR scans by tracking moving human-sized clusters in map frame."""
+
+    def __init__(
+        self,
+        *,
+        min_range=0.25,
+        max_range=6.0,
+        cluster_gap_m=0.22,
+        min_cluster_pts=3,
+        min_width_m=0.08,
+        max_width_m=0.85,
+        match_dist_m=0.65,
+        min_speed_mps=0.22,
+        max_speed_mps=2.5,
+        min_displacement_m=0.18,
+        min_hits=3,
+        track_ttl_s=1.2,
+    ):
+        self.min_range = min_range
+        self.max_range = max_range
+        self.cluster_gap_m = cluster_gap_m
+        self.min_cluster_pts = min_cluster_pts
+        self.min_width_m = min_width_m
+        self.max_width_m = max_width_m
+        self.match_dist_m = match_dist_m
+        self.min_speed_mps = min_speed_mps
+        self.max_speed_mps = max_speed_mps
+        self.min_displacement_m = min_displacement_m
+        self.min_hits = min_hits
+        self.track_ttl_s = track_ttl_s
+        self._next_id = 1
+        self._tracks = {}
+
+    def _extract_clusters(self, ranges, angle_min, angle_inc, rx, ry, yaw_rad):
+        pts = []
+        for i, r in enumerate(ranges):
+            if r is None or not (self.min_range <= r <= self.max_range):
+                continue
+            ang = angle_min + i * angle_inc + yaw_rad
+            wx = rx + r * math.cos(ang)
+            wy = ry + r * math.sin(ang)
+            pts.append((wx, wy, r))
+
+        if len(pts) < self.min_cluster_pts:
+            return []
+
+        # 2D spatial clustering (handles beams passing between a person's legs to a background wall)
+        n = len(pts)
+        visited = [False] * n
+        clusters = []
+        gap_sq = self.cluster_gap_m * self.cluster_gap_m
+        for i in range(n):
+            if visited[i]:
+                continue
+            visited[i] = True
+            cl = [pts[i]]
+            stack = [i]
+            while stack:
+                ci = stack.pop()
+                cx0, cy0, _ = pts[ci]
+                # Check nearby indices in scan order (fast O(n) with wrap-around)
+                for offset in range(-8, 9):
+                    if offset == 0:
+                        continue
+                    j = (ci + offset) % n
+                    if visited[j]:
+                        continue
+                    dx = pts[j][0] - cx0
+                    dy = pts[j][1] - cy0
+                    if (dx * dx + dy * dy) <= gap_sq:
+                        visited[j] = True
+                        cl.append(pts[j])
+                        stack.append(j)
+            clusters.append(cl)
+
+        objects = []
+        for cl in clusters:
+            if len(cl) < self.min_cluster_pts:
+                continue
+            xs = [p[0] for p in cl]
+            ys = [p[1] for p in cl]
+            width = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+            if not (self.min_width_m <= width <= self.max_width_m):
+                continue
+            cx = sum(xs) / len(xs)
+            cy = sum(ys) / len(ys)
+            dist = min(p[2] for p in cl)
+            objects.append((cx, cy, width, dist, len(cl)))
+        return objects
+
+    def update(self, now, ranges, angle_min, angle_inc, rx=0.0, ry=0.0, yaw_rad=0.0):
+        objects = self._extract_clusters(ranges, angle_min, angle_inc, rx, ry, yaw_rad)
+
+        # Expire stale tracks
+        stale = [tid for tid, tr in self._tracks.items() if (now - tr["last_t"]) > self.track_ttl_s]
+        for tid in stale:
+            del self._tracks[tid]
+
+        unmatched_tracks = set(self._tracks.keys())
+        used_objects = set()
+
+        # Greedy nearest-neighbor matching
+        pairs = []
+        for oi, (cx, cy, width, dist, npts) in enumerate(objects):
+            for tid in unmatched_tracks:
+                tr = self._tracks[tid]
+                dt = max(0.05, now - tr["last_t"])
+                pred_x = tr["x"] + tr["vx"] * min(dt, 0.4)
+                pred_y = tr["y"] + tr["vy"] * min(dt, 0.4)
+                d = math.hypot(cx - pred_x, cy - pred_y)
+                max_gate = min(self.match_dist_m, 0.25 + self.max_speed_mps * dt)
+                if d <= max_gate:
+                    pairs.append((d, tid, oi))
+        pairs.sort(key=lambda item: item[0])
+
+        for _d, tid, oi in pairs:
+            if tid not in unmatched_tracks or oi in used_objects:
+                continue
+            unmatched_tracks.remove(tid)
+            used_objects.add(oi)
+            cx, cy, width, dist, npts = objects[oi]
+            tr = self._tracks[tid]
+            dt = now - tr["last_t"]
+            if dt >= 0.04:
+                inst_vx = (cx - tr["x"]) / dt
+                inst_vy = (cy - tr["y"]) / dt
+                alpha = 0.45
+                tr["vx"] = (1.0 - alpha) * tr["vx"] + alpha * inst_vx
+                tr["vy"] = (1.0 - alpha) * tr["vy"] + alpha * inst_vy
+            tr["x"] = cx
+            tr["y"] = cy
+            tr["width"] = width
+            tr["dist"] = dist
+            tr["npts"] = npts
+            tr["last_t"] = now
+            tr["hits"] += 1
+
+        # Create new tracks for unmatched clusters
+        for oi, (cx, cy, width, dist, npts) in enumerate(objects):
+            if oi in used_objects:
+                continue
+            tid = self._next_id
+            self._next_id += 1
+            self._tracks[tid] = {
+                "id": f"person-{tid}",
+                "x0": cx,
+                "y0": cy,
+                "x": cx,
+                "y": cy,
+                "vx": 0.0,
+                "vy": 0.0,
+                "width": width,
+                "dist": dist,
+                "npts": npts,
+                "first_t": now,
+                "last_t": now,
+                "hits": 1,
+            }
+
+        walking = []
+        for tr in self._tracks.values():
+            if tr["hits"] < self.min_hits:
+                continue
+            if (now - tr["last_t"]) > 0.6:
+                continue
+            speed = math.hypot(tr["vx"], tr["vy"])
+            disp = math.hypot(tr["x"] - tr["x0"], tr["y"] - tr["y0"])
+            if self.min_speed_mps <= speed <= self.max_speed_mps and disp >= self.min_displacement_m:
+                conf = min(1.0, 0.55 + 0.1 * min(tr["hits"], 5))
+                walking.append({
+                    "id": tr["id"],
+                    "x": round(tr["x"], 3),
+                    "y": round(tr["y"], 3),
+                    "vx": round(tr["vx"], 2),
+                    "vy": round(tr["vy"], 2),
+                    "speed": round(speed, 2),
+                    "distance": round(tr["dist"], 2),
+                    "width": round(tr["width"], 2),
+                    "confidence": round(conf, 2),
+                })
+        walking.sort(key=lambda p: p["distance"])
+        return walking
+
+
 class State:
     def __init__(self, node):
         from diagnostic_msgs.msg import DiagnosticArray
@@ -563,6 +748,8 @@ class State:
         self.turn180_dir = 1.
         self.final_approach_start = 0.
         self.final_min_dist = math.inf
+        self.people_tracker = LidarPeopleTracker()
+        self.walking_people = []
         self.turn360_active = False
         self.turn360_accum = 0.
         self.turn360_prev_yaw = None
@@ -1295,9 +1482,18 @@ class State:
         if key == "lidar":
             ranges = [round(v, 2) if math.isfinite(v) and msg.range_min <= v <= msg.range_max else None
                       for v in msg.ranges]
-            data = {"angle_min": msg.angle_min + LASER_YAW_OFFSET, "angle_increment": msg.angle_increment,
+            angle_min = msg.angle_min + LASER_YAW_OFFSET
+            data = {"angle_min": angle_min, "angle_increment": msg.angle_increment,
                     "ranges": ranges, "range_max": msg.range_max,
                     "nearest": min((v for v in ranges if v is not None), default=None)}
+            with self.lock:
+                pose, _ = self._nav_pose()
+                rx = float(pose.get("x", 0.0)) if isinstance(pose, dict) else 0.0
+                ry = float(pose.get("y", 0.0)) if isinstance(pose, dict) else 0.0
+                yaw_rad = math.radians(float(pose.get("yaw", 0.0))) if isinstance(pose, dict) else 0.0
+                self.walking_people = self.people_tracker.update(
+                    now, ranges, angle_min, msg.angle_increment, rx=rx, ry=ry, yaw_rad=yaw_rad
+                )
         elif key in ("odom", "fused"):
             p = msg.pose.pose
             data = {"x": round(p.position.x, 3), "y": round(p.position.y, 3),
@@ -1562,6 +1758,7 @@ class State:
                     "nav_path": [[x, y] for x, y in self.nav_path[self.nav_path_index:]] if self.navigating else [],
                     "wheel_rpm": self.wheel_rpm, "pwm_limit": self.pwm_limit, "error": self.error,
                     "goal": self.goal,
+                    "walking_people": list(self.walking_people),
                     "streams": {k: {"age": round(now - t, 2), **data}
                                 for k, (t, data) in self.latest.items()},
                     "bridge_ready": self.manual_client.service_is_ready(),
