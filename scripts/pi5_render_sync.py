@@ -697,6 +697,16 @@ class CumulativeWorldMap:
         except OSError as exc:
             print(f"[render-sync] Failed to save cumulative map: {exc}", flush=True)
 
+    def reset(self):
+        self.grid = None
+        self.ox = 0.0
+        self.oy = 0.0
+        try:
+            if self.npz_path.exists():
+                self.npz_path.unlink()
+        except OSError as exc:
+            print(f"[render-sync] Failed to remove cumulative map cache: {exc}", flush=True)
+
     def meta(self):
         if self.grid is None:
             return None
@@ -1042,6 +1052,14 @@ class KennyRenderBridge:
                 self._local_post("/api/roam", {"enabled": enabled})
                 msg = "Roaming mode enabled on Pi5" if enabled else "Roaming mode stopped on Pi5"
                 print(f"[render-sync] Executing roam -> {msg}", flush=True)
+            elif ctype == "reset_map":
+                slam_reset = self._reset_local_map()
+                msg = (
+                    "SLAM map reset on Pi5 — rebuilding from live LiDAR"
+                    if slam_reset
+                    else "Cached map cleared on Pi5 — rebuilding from live LiDAR"
+                )
+                print(f"[render-sync] Executing reset_map -> {msg}", flush=True)
             elif ctype == "cancel":
                 self._local_post("/api/stop", {"keep_roaming": False})
                 msg = "Emergency stop — drive bridge disarmed"
@@ -1342,6 +1360,15 @@ class KennyRenderBridge:
                     bridge._broadcast_lan_event("state", bridge.get_lan_state())
                     self._send_json(201, wp)
 
+                elif parsed.path == "/api/map/reset":
+                    ok, msg, _ = bridge._run_direct_command({"type": "reset_map"})
+                    bridge._add_lan_log("outbound", "LAN Map Reset", msg, "ok" if ok else "warn")
+                    snap = bridge.get_lan_state()
+                    fp = bridge.get_lan_map()
+                    bridge._broadcast_lan_event("map", fp)
+                    bridge._broadcast_lan_event("state", snap)
+                    self._send_json(200 if ok else 500, {"ok": ok, "dispatchedToRobot": True, "map": fp, "state": snap, "message": msg})
+
                 elif parsed.path == "/api/map":
                     fp = dict(bridge.get_lan_map())
                     fp.update({
@@ -1498,6 +1525,66 @@ class KennyRenderBridge:
                     "yaw": round(math.radians(yaw_deg), 3),
                 }
         return {"x": 0.0, "y": 0.0, "yaw": 0.0}
+
+    def _reset_local_map(self):
+        slam_reset = False
+        try:
+            reply = self._local_post("/api/map/reset", {})
+            slam_reset = bool((reply or {}).get("slam_reset", False))
+        except Exception as exc:
+            print(f"[render-sync] local debugger /api/map/reset warning: {exc}", flush=True)
+
+        self.world_map.reset()
+        for fname in (
+            self.cache_json,
+            self.cache_dir / "cached-live-map.png",
+            self.cache_dir / "cached-live-map.yaml",
+        ):
+            try:
+                if fname.exists():
+                    fname.unlink()
+            except OSError:
+                pass
+
+        self.viewport_bounds = None
+        self.last_map_hash = None
+        self.cells_since_push = 0
+        self.live_map_pushed = False
+        self.cached_map_pushed = False
+        self.last_map_sync = 0.0
+        self.last_map_push = 0.0
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        blank_fp = {
+            "id": f"kenny-slam-reset-{int(time.time() * 1000)}",
+            "name": "Kenny SLAM Map",
+            "resolution": 0.05,
+            "widthMeters": 10.0,
+            "heightMeters": 10.0,
+            "origin": [-5.0, -5.0, 0.0],
+            "coordinateFrame": "ros",
+            "imageDataUrl": None,
+            "rooms": [],
+            "walls": [],
+            "wallSegments": [],
+            "obstacles": [],
+            "updatedAt": now_iso,
+        }
+        with self._lan_lock:
+            self.last_uploaded_floorplan = blank_fp
+            self._lan_state["activeGoal"] = None
+            self._lan_state["plannedPath"] = []
+            self._lan_state["walkingPeople"] = []
+            self._lan_state["roaming"] = False
+            self._lan_state["navStatus"] = "idle"
+            self._lan_state["navDetail"] = "Map reset — rebuilding from live LiDAR"
+            self._lan_state["progress"] = 0
+        self._broadcast_lan_event("map", blank_fp)
+        try:
+            self._push_floorplan(blank_fp, label="reset blank SLAM map")
+        except Exception as exc:
+            print(f"[render-sync] remote blank map push skipped: {exc}", flush=True)
+        return slam_reset
 
     def sync_map_from_yaml(self, yaml_path, pose=None):
         gray, meta = load_yaml_map(yaml_path)

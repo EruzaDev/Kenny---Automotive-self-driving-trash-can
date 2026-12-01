@@ -844,6 +844,47 @@ class State:
             with self.lock:
                 self.error = f"live map view: {exc}"
 
+    def reset_map(self):
+        with self.lock:
+            was_active = bool(self.armed or self.navigating or getattr(self, "roaming", False))
+        if was_active:
+            try:
+                self.disarm("Map reset by operator", keep_roaming=False)
+            except Exception:
+                pass
+        with self.lock:
+            self.map_grid = None
+            if hasattr(self, "frames"):
+                self.frames.pop("live_map", None)
+            if hasattr(self, "latest"):
+                self.latest.pop("live_map", None)
+            self.goal = None
+            self.navigating = False
+            self.roaming = False
+            self.nav_state = "IDLE"
+            self.nav_path = []
+            self.nav_path_index = 0
+            if hasattr(self, "roam_history"):
+                self.roam_history.clear()
+            self.people_tracker = LidarPeopleTracker()
+            self.walking_people = []
+            node = getattr(self, "node", None)
+
+        slam_reset = False
+        if node is not None:
+            try:
+                from slam_toolbox.srv import Reset as SlamReset
+                client = getattr(self, "_slam_reset_client", None)
+                if client is None:
+                    client = node.create_client(SlamReset, "/slam_toolbox/reset")
+                    self._slam_reset_client = client
+                if client.wait_for_service(timeout_sec=0.5):
+                    client.call_async(SlamReset.Request())
+                    slam_reset = True
+            except Exception:
+                pass
+        return {"ok": True, "slam_reset": slam_reset}
+
     def set_goal(self, x, y, yaw=0.0, source="map"):
         from geometry_msgs.msg import PoseStamped
         if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, yaw)):
@@ -1874,6 +1915,10 @@ def handler_for(state):
                     state.return_to_base(data.get("seconds", 45.0))
                 elif path == "/api/roam":
                     state.set_roaming(bool(data.get("enabled", True)))
+                elif path == "/api/map/reset":
+                    reply = state.reset_map()
+                    self.respond(200, json.dumps(reply).encode(), "application/json")
+                    return
                 elif path == "/api/gesture/done":
                     reply = state.handle_gesture_done(data.get("gesture", "ok"), seconds=data.get("seconds", 45.0))
                     self.respond(200, json.dumps(reply).encode(), "application/json")
